@@ -1,2 +1,4 @@
 # Article table of contents. Site title, author and URL belong in the site configuration.
 toc: true
+# Bundle and minify generated glass JavaScript without editing the readable source modules.
+optimize_assets: true

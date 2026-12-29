@@ -2,8 +2,6 @@
   const kind = typeof listingKind === 'string' ? listingKind : 'archives';
   const totalRecords = typeof listingTotal === 'number' ? listingTotal : (is_home() ? welkin_all_posts().length : listingPosts.length);
   const paginated = typeof paginate !== 'undefined' && paginate && page.total > 1;
-  const returnPath = kind === 'categories' ? '/' + config.category_dir + '/' : kind === 'tags' ? '/' + config.tag_dir + '/' : '/';
-  const returnLabel = kind === 'categories' ? '分类目录' : kind === 'tags' ? '标签目录' : '返回档案';
   const years = [];
   listingPosts.forEach(post => {
     const year = post.date.format('YYYY');
@@ -13,10 +11,9 @@
   });
 %>
 <div class="paper-stage paper-stage--listing">
-  <div class="paper-glass" aria-hidden="true"><span class="glass-rim"></span></div>
+  <div class="paper-glass" aria-hidden="true"></div>
   <section class="paper-sheet collection-sheet archive-sheet" aria-labelledby="listing-title">
     <header class="reading-header collection-header">
-      <a class="back-link" href="<%= url_for(returnPath) %>">← <%= returnLabel %></a>
       <div class="collection-heading"><h1 id="listing-title"><%= listingTitle %></h1><p class="listing-summary"><%= totalRecords %> 篇记录</p></div>
     </header>
     <%- partial('_partial/index-nav', { activeIndex: kind }) %>

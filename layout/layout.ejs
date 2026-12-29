@@ -5,6 +5,9 @@
   <%- partial('_partial/head', { homePage }) %>
 </head>
 <body class="<%= homePage ? 'is-home' : 'is-reading' %>" data-site-root="<%= url_for('/') %>" data-home="<%= String(homePage) %>">
+  <% if (!homePage) { %>
+  <script>try{if(localStorage.getItem('welkin-reading-theme')==='dark')document.body.classList.add('reading-dark')}catch{}</script>
+  <% } %>
   <a class="skip" href="#main">跳至正文</a>
   <%- partial('_partial/header', { homePage }) %>
   <main id="main"><%- body %></main>

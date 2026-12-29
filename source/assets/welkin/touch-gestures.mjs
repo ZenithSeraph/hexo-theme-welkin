@@ -88,7 +88,11 @@ export function createArchiveTouchGestures(options) {
   }
 
   function valid(gesture) {
-    return !disposed && context(mode()) === gesture.context && panAllowed() === gesture.pan;
+    if (disposed) return false;
+    // A finger can be on the returning pane as the shelf unlocks. Preserve
+    // this one tap, without turning the contact into a shelf swipe.
+    if (gesture.mode === 'closing' && mode() === 'overview' && panAllowed()) return true;
+    return context(mode()) === gesture.context && panAllowed() === gesture.pan;
   }
 
   function refresh() {
@@ -160,7 +164,13 @@ export function createArchiveTouchGestures(options) {
     if (!gesture.pan || gesture.held) return;
     let distance;
     if (!gesture.axis) {
-      if (Math.hypot(totalX, totalY) < threshold) return;
+      if (Math.hypot(totalX, totalY) < threshold) {
+        if (gesture.moved && !ending) {
+          const axis = dominantAxis(totalX, totalY);
+          options.onDrag?.(axisValue(axis, totalX, totalY) / threshold, gesture);
+        }
+        return;
+      }
       gesture.axis = dominantAxis(totalX, totalY);
       distance = axisValue(gesture.axis, totalX, totalY);
       gesture.axisCoordinate = axisValue(gesture.axis, current.clientX, current.clientY);
@@ -177,7 +187,10 @@ export function createArchiveTouchGestures(options) {
       gesture.axisDirection = direction;
       gesture.pendingDistance = Math.max(-threshold * 2, Math.min(threshold * 2, gesture.pendingDistance + distance));
     } else if (ending) return;
-    if (Math.abs(gesture.pendingDistance) < threshold || now() - gesture.lastStep < stepInterval) return;
+    if (Math.abs(gesture.pendingDistance) < threshold || now() - gesture.lastStep < stepInterval) {
+      if (!ending) options.onDrag?.(gesture.pendingDistance / threshold, gesture);
+      return;
+    }
     const direction = Math.sign(gesture.pendingDistance);
     gesture.pendingDistance -= direction * threshold;
     gesture.stepped = true;
@@ -211,7 +224,7 @@ export function createArchiveTouchGestures(options) {
     if (!touch || !valid(gesture)) { cancel('ended-outside-context'); return; }
     // Some Safari streams coalesce the final coordinate into touchend.
     advance(gesture, point(touch), true);
-    const tap = !gesture.moved && !gesture.held && !gesture.stepped && (gesture.pan || now() - gesture.startTime <= 650) && ['overview', 'opening', 'open'].includes(gesture.mode);
+    const tap = !gesture.moved && !gesture.held && !gesture.stepped && (gesture.pan || now() - gesture.startTime <= 650) && ['overview', 'opening', 'open', 'closing'].includes(gesture.mode);
     const consumed = gesture.pan || tap || gesture.held || gesture.stepped;
     if (consumed && event.cancelable) event.preventDefault();
     active = null;

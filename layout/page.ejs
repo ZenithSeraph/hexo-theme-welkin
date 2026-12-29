@@ -4,5 +4,5 @@
 <% } else if (page.type === 'categories' || page.type === 'tags') { %>
   <%- partial('_partial/taxonomy') %>
 <% } else { %>
-  <div class="paper-stage"><div class="paper-glass" aria-hidden="true"><span class="glass-rim"></span><span class="glass-tab"></span></div><article id="reading-view" class="paper-sheet" aria-labelledby="article-title"><header class="reading-header"><a class="back-link" href="<%= url_for('/') %>">← 返回档案</a><h1 id="article-title"><%= page.title %></h1></header><div id="article-start" class="prose"><%- page.content %></div></article></div>
+  <div class="paper-stage"><div class="paper-glass" aria-hidden="true"></div><article id="reading-view" class="paper-sheet" aria-labelledby="article-title"><header class="reading-header"><a class="back-link" href="<%= url_for('/') %>">← 返回档案</a><h1 id="article-title"><%= page.title %></h1></header><div id="article-start" class="prose"><%- page.content %></div></article></div>
 <% } %>

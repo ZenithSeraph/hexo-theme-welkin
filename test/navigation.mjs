@@ -1,0 +1,90 @@
+// Exercise the shipped home template, controller and list without a network.
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { JSDOM } from 'jsdom';
+import ejs from 'ejs';
+
+const theme = new URL('../', import.meta.url);
+const source = file => readFile(new URL(file, theme), 'utf8');
+const scripts = await Promise.all(['motion', 'app', 'detail-view'].map(name => source('source/assets/welkin/' + name + '.js')));
+const posts = Array.from({ length: 12 }, (_, i) => ({
+  title: '【笔记】第 ' + i + ' 篇', date: '2025-11-03', url: '/blog/' + i + '/',
+  category: i % 2 ? '随笔' : '记录', tags: ['秋季'], excerpt: '章节' + (i + 1),
+}));
+const html = ejs.render(await source('layout/index.ejs'), {
+  config: { title: 'Welkin' }, page: { current: 1 },
+  welkin_all_posts: () => posts.map(post => ({
+    ...post, path:post.url, date:{ format:() => post.date }, categories:[{ name:post.category }],
+  })),
+  welkin_metadata: () => posts[0], welkin_collection: value => value, url_for: value => value,
+});
+
+function create(state = null) {
+  const dom = new JSDOM(html + '<footer id="site-footer" hidden><span id="article-total"></span></footer>',
+    { url:'https://example.com/blog/', runScripts:'outside-only', pretendToBeVisual:true });
+  const w = dom.window;
+  const d = w.document;
+  const get = id => d.getElementById(id);
+  w.WELKIN_POSTS = posts;
+  w.matchMedia = () => ({ matches:true, addEventListener() {}, removeEventListener() {} });
+  w.performance.getEntriesByType = () => [{ type:state ? 'back_forward' : 'navigate' }];
+  w.history.replaceState(state, '');
+  w.scrollTo = ({ top }) => { w.scrollY = top; w.dispatchEvent(new w.Event('scroll')); };
+  get('feature-stage').getBoundingClientRect = () => ({ top:-w.scrollY, bottom:800 - w.scrollY });
+  get('archive').scrollIntoView = () => w.scrollTo({ top:800 });
+  for (const script of scripts) w.eval(script);
+  d.dispatchEvent(new w.Event('DOMContentLoaded'));
+  w.dispatchEvent(new w.Event('pageshow'));
+  const key = (name, target = d.body) => target.dispatchEvent(new w.KeyboardEvent('keydown', { key:name, bubbles:true, cancelable:true }));
+  const input = (id, value) => {
+    get(id).value = value;
+    get(id).dispatchEvent(new w.Event(id === 'search' ? 'input' : 'change', { bubbles:true }));
+  };
+  return { w, d, get, key, input, rows:() => Array.from(get('entries').children) };
+}
+
+let saved;
+{
+  const { w, d, get, key, input, rows } = create();
+  try {
+    assert.equal(rows().length, 8);
+    key('ArrowRight', get('feature-link'));
+    assert.equal(get('feature-stage').dataset.selectedIndex, '1');
+    key('/');
+    assert.equal(d.activeElement, get('search'));
+    assert.equal(get('show-articles').getAttribute('aria-expanded'), 'true');
+    input('search', '０９９Ｘ');
+    assert.equal(rows().length, 0);
+    get('reset-search').click();
+    assert.equal(rows().length, 8);
+    input('category', '随笔');
+    input('search', '２０２５.１１  秋季   随笔');
+    assert.equal(rows().length, 6);
+    key('ArrowRight', get('search'));
+    assert.equal(get('feature-stage').dataset.selectedIndex, '1');
+    w.scrollY = 1130;
+    w.addEventListener('click', event => event.preventDefault(), { once:true });
+    rows()[3].click();
+    saved = w.history.state;
+    assert.equal(w.location.search, '');
+    assert.equal(saved.welkin.top, 1130);
+  } finally { w.close(); }
+}
+{
+  const { w, get, key, rows } = create(saved);
+  try {
+    assert.equal(get('feature-stage').dataset.selectedIndex, '1');
+    assert.equal(rows().length, 6);
+    assert.equal(get('category').value, '随笔');
+    assert.equal(w.scrollY, 1130);
+    get('return-archive').click();
+    assert(get('archive').hidden && get('site-footer').hidden);
+    assert.equal(get('show-articles').getAttribute('aria-expanded'), 'false');
+    get('show-articles').click();
+    w.scrollTo({ top:0 });
+    assert(get('archive').hidden);
+    key('ArrowLeft');
+    assert.equal(get('feature-stage').dataset.selectedIndex, '0');
+  } finally { w.close(); }
+}
+console.log('PASS archive navigation: keys, filters, input normalization, history and return to the shelf.');

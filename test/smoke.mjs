@@ -50,7 +50,8 @@ for (const [label, siteRoot, count] of [['empty', '/', 0], ['root', '/', 3], ['s
     await writeFile(path.join(site, 'source', '_posts', 'example-' + number + '.md'), `---\ntitle: Example ${number}\ndate: 2026-01-0${number} 12:00:00\ncategories: [Notes]\ntags: [Example]\n${number === 1 ? 'cover: /images/cover.png\n' : ''}---\n## Example heading\n\nSynthetic content for theme verification.\n\n\`\`\`js\nconsole.log('example');\n\`\`\`\n`);
   }
   await writeFile(path.join(site, 'source', '_drafts', 'draft.md'), '---\ntitle: Private Draft Fixture\n---\nThis draft must not be published.\n');
-  const result = spawnSync(process.execPath, [cli, 'generate', '--config', path.join(site, '_config.yml')], { cwd: site, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+  // Avoid Windows directory-creation races in brand-new synthetic fixture trees.
+  const result = spawnSync(process.execPath, [cli, 'generate', '--concurrency', '1', '--config', path.join(site, '_config.yml')], { cwd: site, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
   assert.equal(result.status, 0, result.error?.message || result.stdout + result.stderr);
   assert(!/Plugin load failed|Script load failed/.test(result.stdout + result.stderr), result.stdout + result.stderr);
   const output = path.join(site, 'public');
@@ -59,6 +60,8 @@ for (const [label, siteRoot, count] of [['empty', '/', 0], ['root', '/', 3], ['s
   assert(posts.every(post => /^Example \d$/.test(post.title)), 'Draft or unexpected content entered the index.');
   const checked = await checkTheme({ output, config, requireGlassCovers: true });
   if (count) {
+    assert.equal(posts[0].excerpt, "Example heading Synthetic content for theme verification. console.log('example');",
+      'The preview must separate blocks, omit code gutters and decode punctuation.');
     const articlePath = posts[0].url.slice(siteRoot.length);
     const html = await readFile(path.join(output, articlePath, 'index.html'), 'utf8');
     assert(html.includes('Synthetic content for theme verification.'), 'Missing static article content.');

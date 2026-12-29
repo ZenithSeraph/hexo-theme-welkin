@@ -4,11 +4,11 @@
   const newer = position > 0 ? allPosts[position - 1] : null;
   const older = position >= 0 ? allPosts[position + 1] : null;
   const categories = welkin_collection(page.categories);
-  const tags = welkin_collection(page.tags);
+  const tags = welkin_tags(page);
   const contents = theme.toc !== false ? toc(page.content, { list_number: false, max_depth: 3 }) : '';
 %>
 <div class="paper-stage">
-  <div class="paper-glass" aria-hidden="true"><span class="glass-rim"></span><span class="glass-tab"></span></div>
+  <div class="paper-glass" aria-hidden="true"></div>
   <article id="reading-view" class="paper-sheet" aria-labelledby="article-title">
     <header class="reading-header">
       <a class="back-link" href="<%= url_for('/') %>" data-back-to-archive>← 返回档案</a>

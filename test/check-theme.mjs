@@ -1,5 +1,6 @@
 // Inspect an existing Hexo output. This command never builds or writes files.
 import { readFile, readdir, stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -67,10 +68,10 @@ function inspectHtml(html, route) {
   const info = {
     route,
     articleTitle: document.querySelector('#article-title')?.textContent.trim(),
+    robots: document.querySelector('meta[name="robots"]')?.content,
     articleBody: Boolean(document.querySelector('#article-start')),
     paper: Boolean(document.querySelector('.paper-sheet')),
     counter: document.querySelector('#article-total')?.textContent.trim(),
-    scripts: [...document.querySelectorAll('script[src]')].map(element => element.getAttribute('src')),
     resources: [...document.querySelectorAll('script[src],link[href],img[src],source[src]')]
       .map(element => element.getAttribute('src') || element.getAttribute('href')),
     inlineStyles: [...document.querySelectorAll('style')].map(element => element.textContent),
@@ -86,6 +87,9 @@ function inspectHtml(html, route) {
     featureTitle: document.querySelector('#feature-title')?.textContent.trim(),
     featurePosition: document.querySelector('#feature-position')?.textContent.trim(),
     featureHref: document.querySelector('#feature-link')?.getAttribute('href'),
+    featureCover: document.querySelector('#cover-a')?.getAttribute('src'),
+    featureCoverCors: document.querySelector('#cover-a')?.getAttribute('crossorigin'),
+    featureCoverPriority: document.querySelector('#cover-a')?.getAttribute('fetchpriority'),
     archiveCount: document.querySelector('#archive-count')?.textContent.trim(),
     homeEntries: links('#entries .entry'),
   };
@@ -113,13 +117,62 @@ export async function checkTheme({ output = path.join(projectRoot, 'public'), co
     assert(pages.has(route), 'Expected an HTML page: ' + reference);
     return pages.get(route);
   };
+  // Verify final output, including the URLs consumed by the browser. Hexo may
+  // have generated hashes for intermediate files that differ from actual bytes.
+  const versioned = new Map();
+  const prefix = 'assets/welkin/v/';
+  for (const file of files.filter(name => name.startsWith(prefix))) {
+    const parts = /^([a-z][a-z-]*)\.([a-f0-9]{64})\.(css|js|svg)$/.exec(file.slice(prefix.length));
+    assert(parts, 'Invalid versioned path: ' + file);
+    const [, stem, hash, ext] = parts;
+    const name = stem + '.' + ext;
+    assert(!versioned.has(name), 'Duplicate active fingerprint: ' + name);
+    const bytes = await readFile(path.join(output, file));
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), hash, 'Fingerprint mismatch: ' + file);
+    versioned.set(name, file);
+  }
+  const scene = 'glass-scene.js';
+  const bundled = versioned.has(scene);
+  const homeAssets = !posts.length ? ['style.css'] : ['style.css', 'posts.js', 'motion.js', 'app.js', 'detail-view.js', scene];
+  const readingAssets = ['style.css', 'paper.css', 'reading.js'];
+  const texture = 'paper-grain.svg';
+  const plain = name => 'assets/welkin/' + name;
+  const mapped = name => {
+    if (name === 'posts.js' || (name === scene && !bundled)) return plain(name);
+    assert(versioned.has(name), 'Missing fingerprint: ' + name);
+    return versioned.get(name);
+  };
+  assert.equal(versioned.size, bundled ? 8 : 7, 'Wrong number of immutable assets');
+  if (!bundled) {
+    const source = await readFile(path.join(output, plain(scene)), 'utf8');
+    assert.match(source, /import \* as THREE from ['"]three['"]/, 'Bundled scene needs a fingerprint');
+  }
+  const paper = await readFile(path.join(output, mapped('paper.css')), 'utf8');
+  assert(paper.includes('url("' + path.posix.basename(mapped(texture)) + '")'), 'Stale texture URL');
+  for (const page of pages.values()) {
+    const expected = (page.route === 'index.html' ? homeAssets : readingAssets).map(mapped);
+    const actual = page.resources.filter(ref => /\/assets\/welkin\/.*\.(css|js)(?:[?#]|$)/.test(ref));
+    assert(actual.every(ref => !/[?#]/.test(ref)), 'Cache-busting parameter in ' + page.route);
+    assert.deepEqual(actual.map(ref => localFile(ref, page.route)), expected, 'Unexpected theme URLs in ' + page.route);
+    if (page.route !== 'index.html') {
+      assert(!page.resources.some(ref => /\/three(?:\.module|\.core)?\.js(?:[?#]|$)/.test(ref)), 'Three.js loaded by reading page: ' + page.route);
+    }
+    if (config.robots) assert.equal(page.robots, config.robots, 'Changed robots policy: ' + page.route);
+  }
   const home = pages.get('index.html');
   assert(home, 'Missing homepage');
-  assert.equal(home.archiveCount, String(posts.length), 'Homepage total differs from the generated index');
-  assert.equal(home.featurePosition, posts.length ? '01 / ' + String(posts.length).padStart(2, '0') : '00 / 00');
-  if (posts.length) {
+  if (!posts.length) {
+    assert(home.featureTitle && !home.featureHref && !home.featurePosition, 'Empty shelf must not advertise a missing article');
+  } else {
+    assert.equal(home.archiveCount, String(posts.length), 'Homepage total differs from the generated index');
+    assert.equal(home.featurePosition, '01 / ' + String(posts.length).padStart(2, '0'));
     assert.equal(home.featureTitle, posts[0].title, 'Latest homepage title is stale');
     assert.equal(localFile(home.featureHref), localFile(posts[0].url), 'Latest homepage URL is stale');
+    assert.equal(home.featureCover || '', posts[0].glassCover || '', 'Initial HTML must use the exact prepared cover from the article index');
+    if (posts[0].glassCover) {
+      assert.equal(home.featureCoverCors, 'anonymous', 'Initial cover must share the same-origin CORS request mode');
+      assert.equal(home.featureCoverPriority, 'high', 'Initial cover must be discoverable with high priority');
+    }
   }
   const postRoutes = posts.map(post => localFile(post.url));
   assert.equal(new Set(postRoutes).size, posts.length, 'Two index entries point to the same article');
@@ -146,6 +199,7 @@ export async function checkTheme({ output = path.join(projectRoot, 'public'), co
     for (const name of post.categories || (post.category ? [post.category] : [])) {
       addTaxonomy(categories, name, article.route, article.categoryLinks, 'category');
     }
+    assert.deepEqual(article.tagLinks.map(link => link.text), post.tags || [], 'Article tag order differs from search index');
     for (const name of post.tags || []) addTaxonomy(tags, name, article.route, article.tagLinks, 'tag');
     if (post.glassCover) {
       const cover = localFile(post.glassCover);
@@ -157,6 +211,8 @@ export async function checkTheme({ output = path.join(projectRoot, 'public'), co
         assert(image.width > 0 && image.height > 0, 'Unreadable glass cover: ' + cover);
         if (cover.startsWith('assets/welkin/covers/')) {
           assert.equal(image.format, 'webp');
+          const { width, height } = image.autoOrient || image;
+          assert.deepEqual(post.glassSize, [width, height], 'Incorrect reserved aperture: ' + cover);
           assert(bytes <= 2 * 1024 * 1024 && Math.max(image.width, image.height) <= 2560, 'Unbounded generated glass cover: ' + cover);
         }
         covers.add(cover);
@@ -249,9 +305,6 @@ export async function checkTheme({ output = path.join(projectRoot, 'public'), co
   };
   for (const page of pages.values()) {
     assert.equal(page.counter, posts.length + ' 篇记录', 'Footer total differs in ' + page.route);
-    if (page.route !== 'index.html') {
-      assert(!page.scripts.some(source => /(?:\/assets\/welkin\/(?:glass-scene|app|motion|detail-view)\.js|\/three(?:\.module|\.core)?\.js)(?:[?#]|$)/.test(source)), 'Homepage/Three.js code loaded by reading page: ' + page.route);
-    }
     page.navigation.forEach(link => { if (link.href && !link.href.startsWith('#')) localPage(link.href, page.route); });
     page.resources.forEach(reference => enqueue(reference, page.route));
     Object.values(page.imports).forEach(reference => enqueue(reference, page.route));
@@ -276,7 +329,7 @@ export async function checkTheme({ output = path.join(projectRoot, 'public'), co
   return {
     posts,
     summary: { output, htmlPages: pages.size, articles: posts.length, categories: categories.size, tags: tags.size,
-      listingsChecked, paginatedListings, themeResourcesChecked: resourceSeen.size, readableSameOriginCovers: covers.size, unavailableCovers },
+      listingsChecked, paginatedListings, themeResourcesChecked: resourceSeen.size, fingerprintedAssets: versioned.size, readableSameOriginCovers: covers.size, unavailableCovers },
   };
 }
 

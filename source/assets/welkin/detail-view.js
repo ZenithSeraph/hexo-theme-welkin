@@ -20,7 +20,6 @@
     const panel = document.getElementById('detail-panel');
     const excerpt = document.getElementById('detail-excerpt');
     const original = document.getElementById('detail-original');
-    const tags = document.getElementById('detail-tags');
     const archive = document.getElementById('archive');
     const footer = document.getElementById('site-footer');
     const showArticles = document.getElementById('show-articles');
@@ -30,6 +29,10 @@
     const reducedQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
     let previousState = 'overview';
     let pendingArchive = false;
+    let focusSearch = false;
+    let leftStage = Boolean(archive && !archive.hidden);
+    const search = document.getElementById('search');
+    const back = document.getElementById('return-archive');
     let backgroundPress = null;
     let layoutFrame = 0;
     let keyboardNavigation = false;
@@ -52,11 +55,22 @@
     function bindDetail() {
       const post = posts()[currentIndex()];
       const text = post && typeof post.excerpt === 'string' ? post.excerpt : '';
-      if (excerpt) { excerpt.textContent = Array.from(text).slice(0, 480).join(''); excerpt.scrollTop = 0; }
-      const articleTags = post && Array.isArray(post.tags) ? post.tags.filter(tag => typeof tag === 'string') : [];
-      if (tags) {
-        tags.textContent = articleTags.join(' · ');
-        tags.hidden = articleTags.length === 0;
+      if (excerpt) {
+        if (post?.previewRows?.length) {
+          const table = document.createElement('table');
+          post.previewRows.forEach((row, index) => {
+            const line = table.insertRow();
+            for (const value of row) {
+              const cell = document.createElement(index ? 'td' : 'th');
+              cell.textContent = value;
+              line.append(cell);
+            }
+          });
+          excerpt.replaceChildren(table);
+        } else {
+          excerpt.textContent = text;
+        }
+        excerpt.scrollTop = 0;
       }
       if (original) {
         const url = post && typeof post.url === 'string' ? post.url : '';
@@ -68,13 +82,13 @@
 
     function updateDetailLayout() {
       if (!media) return;
-      if (layoutFrame) cancelAnimationFrame(layoutFrame);
+      if (layoutFrame) return;
       layoutFrame = requestAnimationFrame(() => {
         layoutFrame = 0;
         const height = media.clientHeight;
         const headingHeight = featureLink.offsetHeight;
-        const mobile = window.matchMedia('(max-width:700px)').matches;
-        const inset = (mobile ? 20 : 26) + (stage.dataset.glassCover === 'fallback' ? height * (mobile ? .30 : .38) : 0);
+        const mobile = getComputedStyle(stage).getPropertyValue('--stacked').trim() === '1';
+        const inset = (height < 310 ? 12 : mobile ? 20 : 26) + (stage.dataset.glassCover === 'fallback' ? height * (mobile ? .30 : .38) : 0);
         media.style.setProperty('--heading-travel', (height * .43 - headingHeight * .5 - inset) + 'px');
         const mobileOverviewTop = height - headingHeight - 90;
         media.style.setProperty('--mobile-heading-travel', (inset - mobileOverviewTop) + 'px');
@@ -89,8 +103,46 @@
       if (footer) footer.hidden = false;
       document.body.classList.add('articles-visible');
       if (showArticles) showArticles.setAttribute('aria-expanded', 'true');
+      if (focusSearch) {
+        focusSearch = false;
+        search?.focus({ preventScroll: true });
+      } else if (keyboardNavigation) {
+        archive.tabIndex = -1;
+        archive.focus({ preventScroll: true });
+      }
       archive.scrollIntoView({ behavior: reducedQuery.matches ? 'instant' : 'smooth', block: 'start' });
     }
+
+    // When the reader scrolls all the way back, release the native list
+    // scroll surface so the glass field owns wheel and swipe input again.
+    function finishReturn() {
+      if (!archive || archive.hidden) return;
+      leftStage = false;
+      if (archive.contains(document.activeElement) || footer?.contains(document.activeElement)) {
+        showArticles?.focus({ preventScroll: true });
+      }
+      archive.hidden = true;
+      if (footer) footer.hidden = true;
+      document.body.classList.remove('articles-visible');
+      showArticles?.setAttribute('aria-expanded', 'false');
+      if (location.hash === '#archive') history.replaceState(history.state, '', location.pathname + location.search);
+    }
+    function returnToStage() {
+      if (scrollY <= 1) finishReturn();
+      else {
+        leftStage = true;
+        window.scrollTo({ top: 0, behavior: reducedQuery.matches ? 'instant' : 'smooth' });
+      }
+    }
+    if (back) {
+      back.hidden = false;
+      back.addEventListener('click', returnToStage);
+    }
+    window.addEventListener('scroll', () => {
+      if (!archive || archive.hidden) return;
+      if (scrollY > 12) leftStage = true;
+      if (leftStage && scrollY <= 1) finishReturn();
+    }, { passive: true });
 
     function syncView() {
       const state = currentState();
@@ -102,7 +154,10 @@
         selector.setAttribute('aria-disabled', String(inspecting));
       }
       if (close) close.hidden = !inspecting;
-      if (panel) panel.hidden = !inspecting;
+      if (panel) {
+        panel.hidden = !inspecting;
+        panel.inert = state !== 'open';
+      }
       featureLink.tabIndex = linkUnavailable ? -1 : 0;
       featureLink.setAttribute('aria-expanded', String(inspecting));
       if (linkUnavailable) featureLink.setAttribute('aria-disabled', 'true');
@@ -110,7 +165,10 @@
       const navigationUnavailable = inspecting || posts().length < 2;
       if (previous) previous.disabled = navigationUnavailable;
       if (next) next.disabled = navigationUnavailable;
-      if (inspecting) bindDetail();
+      if (inspecting && (previousState === 'overview' || panel.dataset.index !== String(currentIndex()))) {
+        bindDetail();
+        panel.dataset.index = String(currentIndex());
+      }
       updateDetailLayout();
 
       const wasInspecting = previousState !== 'overview';
@@ -156,11 +214,12 @@
       }
       if (!posts()[currentIndex()]) return;
       pendingArchive = false;
-      window.dispatchEvent(new CustomEvent('welkin-open', { detail: { index: currentIndex() } }));
+      const detail = { index: currentIndex() };
+      window.dispatchEvent(new CustomEvent('welkin-open', { detail }));
       // Dispatch is synchronous. If the module has not installed a working
       // listener, leave the original link's browser behavior fully available.
       const accepted = currentState();
-      if (accepted === 'opening' || accepted === 'open') {
+      if (accepted === 'opening' || accepted === 'open' || detail.queued) {
         event.preventDefault();
         syncView();
       }
@@ -209,8 +268,21 @@
     if (next) next.addEventListener('click', () => selectAdjacent(1));
 
     document.addEventListener('keydown', event => {
-      if (event.defaultPrevented) return;
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       keyboardNavigation = true;
+      if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey
+        && !event.target.closest?.('input,select,textarea,[contenteditable="true"],[role="textbox"]')) {
+        event.preventDefault();
+        focusSearch = true;
+        requestArticles();
+        return;
+      }
+      if (event.key === 'Escape' && currentState() === 'overview' && archive && !archive.hidden) {
+        if ((event.target === search && search.value) || event.target === document.getElementById('category')) return;
+        event.preventDefault();
+        returnToStage();
+        return;
+      }
       if (event.key === 'Escape' && currentState() !== 'overview') {
         event.preventDefault();
         requestClose();
@@ -220,7 +292,9 @@
       const direction = ['ArrowRight', 'ArrowDown'].includes(event.key) ? 1 : ['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : 0;
       if (!direction) return;
       const target = event.target;
-      if (target instanceof Element && target.closest('input, select, textarea, a, button, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')) return;
+      if (archive && !archive.hidden) return;
+      const selectorFocus = target === featureLink || target === previous || target === next;
+      if (!selectorFocus && target instanceof Element && target.closest('input, select, textarea, a, button, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')) return;
       if (window.getSelection()?.toString()) return;
       const rect = stage.getBoundingClientRect();
       const viewportHeight = window.innerHeight || document.documentElement.clientHeight;
@@ -236,14 +310,14 @@
       showArticles.setAttribute('aria-expanded', String(Boolean(archive && !archive.hidden)));
       showArticles.addEventListener('click', requestArticles);
     }
-    document.querySelectorAll('a[data-nav="archive"]').forEach(link => {
-      link.addEventListener('click', event => {
-        if (!plainClick(event)) return;
-        event.preventDefault();
-        requestArticles();
-      });
-    });
 
+    // Expose an extra tab stop only when a long excerpt actually scrolls.
+    if (excerpt && typeof ResizeObserver === 'function') {
+      new ResizeObserver(() => {
+        if (excerpt.scrollHeight > excerpt.clientHeight + 1) excerpt.tabIndex = 0;
+        else excerpt.removeAttribute('tabindex');
+      }).observe(excerpt);
+    }
     const observer = new MutationObserver(syncView);
     observer.observe(stage, { attributes: true, attributeFilter: ['data-archive-view', 'data-selected-index'] });
     const coverObserver = new MutationObserver(updateDetailLayout);
@@ -260,7 +334,7 @@
       if (window.location.hash === '#archive') requestArticles();
     });
     syncView();
-    if (window.location.hash === '#archive') requestArticles();
+    if (window.location.hash === '#archive' && archive?.hidden) requestArticles();
   }
 
   window.addEventListener('welkin-ready', initializeDetailView);

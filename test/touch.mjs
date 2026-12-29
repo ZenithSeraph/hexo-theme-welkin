@@ -18,7 +18,7 @@ function fixture() {
   const el = id => d.getElementById(id);
   let time = 0, timerId = 0, mode = 'overview', ready = true;
   const timers = new Map();
-  const calls = { steps: [], taps: [], holds: 0, releases: 0, links: 0, buttons: 0 };
+  const calls = { drags: [], steps: [], taps: [], holds: 0, releases: 0, links: 0, buttons: 0 };
   el('feature-link').addEventListener('click', event => { event.preventDefault(); calls.links++; });
   el('next').addEventListener('click', () => calls.buttons++);
   el('show').addEventListener('click', () => calls.buttons++);
@@ -31,6 +31,7 @@ function fixture() {
     now: () => time,
     setTimer(fn, delay) { const id = ++timerId; timers.set(id, { fn, at: time + delay }); return id; },
     clearTimer: id => timers.delete(id),
+    onDrag(fraction) { calls.drags.push(fraction); },
     onStep(direction) { calls.steps.push(direction); el('next').click(); },
     onTap(gesture) { calls.taps.push(gesture); if (gesture.kind === 'feature-link') el('feature-link').click(); },
     onHold() { calls.holds++; }, onRelease() { calls.releases++; },
@@ -66,6 +67,59 @@ function fixture() {
 
 const tests = [];
 const test = (name, run) => tests.push([name, run]);
+
+test('a tap on the returning sleeve survives settling without becoming a swipe or a second click', () => {
+  const f = fixture();
+  try {
+    const canvas = f.el('canvas');
+    for (const settle of [false, true]) {
+      f.setMode('closing');
+      const start = f.contact(1, 100, 200);
+      f.touch('touchstart', canvas, [start]);
+      f.tick(62);
+      if (settle) f.setMode('overview');
+      assert(f.touch('touchend', canvas, [], [start]).defaultPrevented);
+      assert(f.click(canvas, 100, 200).defaultPrevented);
+    }
+    assert.deepEqual(f.calls.taps.map(t => t.mode), ['closing', 'closing']);
+    f.setMode('closing');
+    const start = f.contact(1, 100, 200), end = f.contact(1, 100, 130);
+    f.touch('touchstart', canvas, [start]);
+    f.setMode('overview');
+    f.touch('touchmove', canvas, [end]);
+    f.touch('touchend', canvas, [], [end]);
+    assert.equal(f.calls.taps.length, 2);
+    assert.equal(f.calls.steps.length, 0);
+  } finally { f.close(); }
+});
+
+test('a partial pull previews a slot without selecting it or firing a tap', () => {
+  const f = fixture();
+  try {
+    const canvas = f.el('canvas');
+    const start = f.contact(1, 160, 220), half = f.contact(1, 160, 202);
+    f.touch('touchstart', canvas, [start]);
+    f.touch('touchmove', canvas, [f.contact(1, 161, 221)]);
+    assert.deepEqual(f.calls.drags, []);
+    f.touch('touchmove', canvas, [half]);
+    assert.deepEqual(f.calls.drags, [-.5]);
+    f.touch('touchend', canvas, [], [half]);
+    assert.equal(f.calls.releases, 1);
+    assert.deepEqual(f.calls.steps, []);
+    assert.deepEqual(f.calls.taps, []);
+
+    f.touch('touchstart', canvas, [start]);
+    f.touch('touchmove', canvas, [half]);
+    f.touch('touchcancel', canvas, [], [half]);
+    assert.equal(f.calls.releases, 2);
+    assert.equal(f.controller.isActive(), false);
+    f.setMode('open');
+    f.touch('touchstart', canvas, [start]);
+    f.touch('touchmove', canvas, [half]);
+    f.touch('touchend', canvas, [], [half]);
+    assert.deepEqual(f.calls.drags, [-.5, -.5], 'native detail scroll must never move the shelf');
+  } finally { f.close(); }
+});
 
 test('Safari first tiny move is cancelled; all eight directions step before touchend', () => {
   for (const [dx, dy, expected] of [[-60, 0, -1], [60, 0, 1], [0, -60, -1], [0, 60, 1], [-45, -45, -1], [45, -45, -1], [-45, 45, 1], [45, 45, 1]]) {

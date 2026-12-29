@@ -7,7 +7,9 @@
  * Adapted motion formulas: Copyright (c) 2026 LBEILC (MIT).
  */
 import * as THREE from 'three';
-import { RoomEnvironment } from './vendor/RoomEnvironment.js';
+import { spring as advanceSpring, advanceTravel, liftAt, turnAt, updateMarker } from './archive-motion.mjs';
+import { glassVertex, glassFragment } from './sleeve-glass.mjs';
+import { drawPrint, printLayout, sheetWidth, sheetHeight } from './archive-print.mjs';
 import { RoundedBoxGeometry } from './vendor/RoundedBoxGeometry.js';
 import { createArchiveTouchGestures } from './touch-gestures.mjs';
 import { articleIndexAt, classifyArchiveTarget, createWheelAccumulator, fingerDirection, nearestArticleCell } from './archive-input.mjs';
@@ -17,6 +19,7 @@ let disposeScene = null;
 function initializeGlassScene() {
   const mount = document.getElementById('glass-scene');
   const stage = document.getElementById('feature-stage');
+  const masthead = document.querySelector('.site-header');
   const selector = document.getElementById('post-selector');
   const homeView = document.getElementById('home-view');
   const articleList = document.getElementById('archive');
@@ -33,9 +36,7 @@ function initializeGlassScene() {
   let disposed = false;
   let inView = true;
   let frame = 0;
-  let idleTimer = 0;
   let previousTime = 0;
-  let lastPaintTime = 0;
   let renderAverage = 0;
   let measuredFrames = 0;
   const rafIntervals = new Float64Array(240);
@@ -48,6 +49,8 @@ function initializeGlassScene() {
   let rafCycleActive = false;
   let rafLastPublishedAt = 0;
   let qualityLocked = false;
+  let slowFrames = 0;
+  let lowThroughput = false;
   let qualityRestoreTimer = 0;
   let qualityChangeCount = 0;
   let appliedQuality = null;
@@ -56,28 +59,27 @@ function initializeGlassScene() {
   let prewarmHandle = null;
   let prewarmPromise = null;
   let prewarmComplete = false;
-  let warmupCursor = 0;
+  const labelCache = new Set();
   const coverCache = new Map();
   const coverCacheLimit = 4;
   let coverWarmTimer = 0;
   let coverGeneration = 0;
   let activeCoverIndex = -1;
   const readiness = { value: 0, velocity: 0 };
-  let dwellTimer = 0;
-  let hovered = -1;
   let pointerStart = null;
   let touchGestures = null;
   let wheelInput = null;
   let lastPointerClick = null;
   let suppressNextClick = false;
-  let hoverIndex = -1;
   let hoverCellKey = '';
   let titleHoverTimer = 0;
   let titleHoverGeneration = 0;
   let titlePendingKey = '';
   let titleVisibleKey = '';
   let externallyPaused = false;
-  let mobileView = matchMedia('(max-width: 700px)').matches;
+  // The same CSS breakpoint drives the caption, camera and hit regions.
+  const stackedLayout = () => getComputedStyle(stage).getPropertyValue('--stacked').trim() === '1';
+  let mobileView = stackedLayout();
   let selected = Math.max(0, Math.min(buttons.length - 1, Number(stage.dataset.selectedIndex) || 0));
   // Logical articles and the overscanned drawing pool are independent. Every
   // physical cell repeats one of the real article identities, never a fake post.
@@ -91,20 +93,23 @@ function initializeGlassScene() {
   const columnArticleOffset = Math.max(1, Math.ceil(buttons.length / 5));
   const columnPitch = 2.53;
   const rowPitch = 0.365;
+  // Share a slower clock across the lift, camera and waves, without delaying input.
+  const motionRate = 0.72;
+  const liftHeight = 2.10;
+  const travel = { value: 0, velocity: 0 };
+  let dragOffset = 0;
   const shoulder = { value: selectedCell.row, velocity: 0 };
   const laneFocus = { value: selectedCell.column, velocity: 0 };
-  const extraction = { value: 0, velocity: 0 };
-  const inspection = { value: 0, velocity: 0 };
+  const extraction = { value: 0 };
+  const inspection = { value: 0 };
   let viewIntent = false;
   let viewPhase = 'overview';
   let inspectionIndex = selected;
   let pendingOpenIndex = null;
-  let lastInteraction = performance.now();
   let overviewSpan = 7;
   let inspectionSpan = 2.6;
-  let hasFramed = false;
+  let inspectionOffsetY = 0;
   let pulses = [];
-  let hoverLockedUntil = 0;
   let renderer;
 
   try {
@@ -112,13 +117,14 @@ function initializeGlassScene() {
   } catch (_) {
     mount.dataset.webgl = 'unavailable';
     mount.hidden = true;
+    stage.dispatchEvent(new Event('welkin-flat-cover'));
     return;
   }
 
   const scene = new THREE.Scene();
-  const background = new THREE.Color('#eae5e1');
-  scene.background = background;
-  scene.fog = new THREE.Fog(background, 125, 170);
+  const background = new THREE.Color('#efede7');
+  renderer.autoClear = false;
+  scene.fog = new THREE.Fog(background, 24, 32);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.05;
@@ -137,6 +143,8 @@ function initializeGlassScene() {
   // The stage Touch Events controller sets the complete ancestor chain before
   // gestures begin; detail and expanded-list modes remain native-scrollable.
   canvas.style.touchAction = 'auto';
+  // Keep the transparent stage visible until the first complete draw.
+  canvas.style.opacity = '0';
   mount.appendChild(canvas);
   mount.dataset.webgl = 'ready';
   mount.dataset.archiveCount = String(buttons.length);
@@ -151,114 +159,76 @@ function initializeGlassScene() {
   stage.dataset.glassCover = 'none';
   stage.style.setProperty('--archive-detail', '0');
 
-  const environment = new RoomEnvironment();
-  const pmrem = new THREE.PMREMGenerator(renderer);
-  const environmentTarget = pmrem.fromScene(environment, 0.04);
-  scene.environment = environmentTarget.texture;
-  scene.environmentIntensity = 0.48;
-  environment.dispose();
-  pmrem.dispose();
-
-  scene.add(new THREE.HemisphereLight('#fffaf5', '#b4a18c', 0.65));
-  const key = new THREE.DirectionalLight('#fff7ed', 1.4);
-  key.position.set(-6, 14, -5);
+  scene.add(new THREE.HemisphereLight('#fffcf6', '#b2a38f', 1.78));
+  const key = new THREE.DirectionalLight('#fffaf4', 1.6);
+  key.position.set(-6, 14, 7);
   scene.add(key);
-  const fill = new THREE.DirectionalLight('#ffffff', 0.6);
-  fill.position.set(7, 8, -10);
-  scene.add(fill);
 
-  const focus = new THREE.Vector3(0, 1.12, 0);
-  const layoutFocus = focus.clone();
-  const focusTarget = focus.clone();
-  const desiredFocus = focus.clone();
-  const focusVelocity = new THREE.Vector3();
-  // The camera stays at least 72 units from the archive. A tighter near plane
-  // gives the ink sitting 0.0015 units above the top surface stable depth.
-  const camera = new THREE.PerspectiveCamera(3, 1, 10, 250);
-  const returnProbeCamera = new THREE.PerspectiveCamera(3, 1, 10, 250);
+  const layoutFocus = new THREE.Vector3();
+  const focusTarget = new THREE.Vector3();
+  const cameraTarget = new THREE.Vector3();
+  const planeUp = new THREE.Vector3();
+  const planeRight = new THREE.Vector3();
+  const restOffset = new THREE.Vector3();
+  const lightX = { value: 0, velocity: 0 };
+  const lightY = { value: 0, velocity: 0 };
+  // A restrained perspective gives the nearer shelves scale and parallax.
+  // Keep a matching reference camera for the subpixel return test.
+  const surveyDistance = 23;
+  const readingDistance = 14;
+  const camera = new THREE.PerspectiveCamera(10, 1, 3, 55);
+  const returnProbeCamera = new THREE.PerspectiveCamera(10, 1, 3, 55);
   const currentReturnProbe = new THREE.Vector3();
   const settledReturnProbe = new THREE.Vector3();
   const direction = new THREE.Vector3();
   const cameraRight = new THREE.Vector3();
   const cameraUp = new THREE.Vector3();
-  const inspectionDirection = new THREE.Vector3(-0.277, 0.238, 0.931).normalize();
+  const inspectionDirection = new THREE.Vector3(-.275, .197, .941).normalize();
   const liveDirection = new THREE.Vector3();
   function setCameraAngle(mobile) {
-    const yaw = THREE.MathUtils.degToRad(59);
+    const yaw = THREE.MathUtils.degToRad(57);
     const elevation = THREE.MathUtils.degToRad(mobile ? 23 : 19);
     direction.set(-Math.sin(yaw) * Math.cos(elevation), Math.sin(elevation), Math.cos(yaw) * Math.cos(elevation));
     cameraRight.set(Math.cos(yaw), 0, Math.sin(yaw));
     cameraUp.set(Math.sin(yaw) * Math.sin(elevation), Math.cos(elevation), -Math.cos(yaw) * Math.sin(elevation));
   }
   setCameraAngle(columns === 3);
-  const cameraPosition = focus.clone().addScaledVector(direction, 100);
+  const cameraPosition = focusTarget.clone().addScaledVector(direction, surveyDistance);
   camera.position.copy(cameraPosition);
-  camera.lookAt(focus);
+  camera.lookAt(focusTarget);
 
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2();
   const pointerTarget = new THREE.Vector2();
   const pointerCurrent = new THREE.Vector2();
+  const reflectionSpot = new THREE.Vector3();
+  const pixelScale = new THREE.Vector2();
+  const poolLight = { value: 0, velocity: 0 };
   const archives = [];
-  const hitTargets = [];
   const poolCells = [];
   const cellStates = new Map();
   let shellBatch;
-  let backingBatch;
   let hitBatch;
-  let frameBatch;
+  let insertBatch;
   let tabBatch;
   let shadowBatch;
   let titleBatch;
   let atlasAttribute;
   let titleOpacityAttribute;
-  let detailMixAttribute;
-  let contentsMixAttribute;
+  let glassAttribute;
   const resources = new Set();
   const textures = new Set();
   const registry = resource => { resources.add(resource); return resource; };
-  const boxGeometries = new Map();
-  const metal = registry(new THREE.MeshStandardMaterial({ color: '#969f9b', roughness: 0.25, metalness: 0.28 }));
-  const softMetal = registry(new THREE.MeshStandardMaterial({ color: '#f0ede7', roughness: 0.35, metalness: 0.12 }));
-  const graphite = registry(new THREE.MeshStandardMaterial({ color: '#454845', roughness: 0.36, metalness: 0.08 }));
-  const paperMaterial = registry(new THREE.MeshStandardMaterial({ color: '#eeeae3', roughness: 0.87, metalness: 0 }));
-  const tabMaterial = registry(new THREE.MeshStandardMaterial({ color: '#e4d6c5', roughness: 0.45, metalness: 0.05 }));
-  const rimMaterial = registry(new THREE.MeshStandardMaterial({ color: '#fff5e9', roughness: 0.27, metalness: 0.08, envMapIntensity: 0.75 }));
-  const rearMaterial = registry(new THREE.MeshStandardMaterial({ color: '#f3f0e9', roughness: 0.55, metalness: 0, transparent: true, opacity: 0.14, depthWrite: false }));
-  const contentsCoverage = { value: 0 };
-  const contentsOrigin = { value: new THREE.Vector3() };
-
-  // Coverage is fixed in each archive's local XY plane, not randomized per
-  // frame. Interior pieces remain opaque so the transmission pass can see them.
-  const stableCoverageShader = `
-float welkinCoverageThreshold(vec2 localXY) {
-  vec2 cell = floor(localXY * 180.0);
-  return fract(sin(dot(cell, vec2(12.9898, 78.233))) * 43758.5453);
-}
-`;
-  function addContentsCoverage(material) {
-    material.onBeforeCompile = shader => {
-      shader.uniforms.uWelkinContentsCoverage = contentsCoverage;
-      shader.uniforms.uWelkinContentsOrigin = contentsOrigin;
-      shader.vertexShader = shader.vertexShader.replace('#include <common>', '#include <common>\nuniform vec3 uWelkinContentsOrigin;\nvarying vec2 vWelkinContentsXY;');
-      shader.vertexShader = shader.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nvWelkinContentsXY = (modelMatrix * vec4(transformed, 1.0)).xy - uWelkinContentsOrigin.xy;');
-      shader.fragmentShader = shader.fragmentShader.replace('#include <common>', '#include <common>\nuniform float uWelkinContentsCoverage;\nvarying vec2 vWelkinContentsXY;\n' + stableCoverageShader);
-      shader.fragmentShader = shader.fragmentShader.replace('#include <alphatest_fragment>', '#include <alphatest_fragment>\nif (uWelkinContentsCoverage <= 0.0) discard;\nif (uWelkinContentsCoverage < 1.0 && welkinCoverageThreshold(vWelkinContentsXY) >= uWelkinContentsCoverage) discard;');
-    };
-    material.customProgramCacheKey = () => 'welkin-opaque-contents-coverage-v1';
-    return material;
-  }
-  [metal, softMetal, graphite, paperMaterial].forEach(addContentsCoverage);
-
-  function box(width, height, depth, material, radius = 0.018) {
-    const key = `${width}/${height}/${depth}/${radius}`;
-    let geometry = boxGeometries.get(key);
-    if (!geometry) {
-      geometry = registry(new RoundedBoxGeometry(width, height, depth, 2, Math.min(radius, depth * 0.46)));
-      boxGeometries.set(key, geometry);
-    }
-    return new THREE.Mesh(geometry, material);
-  }
+  const tabMaterial = registry(new THREE.MeshPhongMaterial({
+    color: '#fffdf4', specular: '#bca577', shininess: 34, toneMapped: false, transparent: true, depthWrite: false,
+  }));
+  tabMaterial.onBeforeCompile = shader => {
+    shader.vertexShader = shader.vertexShader.replace('#include <common>', '#include <common>\nattribute float tabWeight; varying float brass;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nbrass = tabWeight;');
+    shader.fragmentShader = shader.fragmentShader.replace('#include <common>', '#include <common>\nvarying float brass;')
+      .replace('#include <color_fragment>', '#include <color_fragment>\ndiffuseColor.a *= brass;');
+  };
+  tabMaterial.customProgramCacheKey = () => 'welkin-brass-1';
 
   function textureFrom(draw, width, height) {
     const surface = document.createElement('canvas');
@@ -270,40 +240,6 @@ float welkinCoverageThreshold(vec2 localXY) {
     texture.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
     textures.add(texture);
     return texture;
-  }
-
-  // A small original print plate; all article names remain real DOM text.
-  function makePrint(index, date) {
-    return textureFrom((context, width, height) => {
-      context.fillStyle = '#eeeae3';
-      context.fillRect(0, 0, width, height);
-      context.fillStyle = '#4e504b';
-      context.textBaseline = 'top';
-      context.font = '500 104px Arial, sans-serif';
-      context.fillText(String(index + 1).padStart(2, '0'), 22, 30);
-      context.font = '44px Arial, sans-serif';
-      context.fillStyle = '#76786e';
-      context.fillText((date || '').replaceAll('-', '.'), 24, 184);
-      context.fillStyle = '#c6c5b9';
-      context.fillRect(24, 240, 272, 1.5);
-    }, 384, 1170);
-  }
-
-  function makeCaption(index) {
-    const post = posts[index] || {};
-    return textureFrom((context, width, height) => {
-      context.fillStyle = '#eeeae3';
-      context.fillRect(0, 0, width, height);
-      context.scale(2, 2);
-      context.textBaseline = 'top';
-      context.fillStyle = '#555b54';
-      context.font = '500 34px "Microsoft YaHei", "PingFang SC", Arial, sans-serif';
-      const title = Array.from(post.title || '');
-      context.fillText(title.slice(0, 16).join('') + (title.length > 16 ? '…' : ''), 18, 18, width / 2 - 36);
-      context.fillStyle = '#878b80';
-      context.font = '26px "Microsoft YaHei", "PingFang SC", Arial, sans-serif';
-      context.fillText(Array.from(post.category || '').slice(0, 12).join(''), 18, 75, width / 2 - 36);
-    }, 1536, 246);
   }
 
   const shadowTexture = textureFrom((context, width, height) => {
@@ -319,12 +255,6 @@ float welkinCoverageThreshold(vec2 localXY) {
   const width = 2.35;
   const height = 1.73;
   const baseY = height / 2 + 0.09;
-  const coverWidth = 1.37;
-  const coverHeight = 1.06;
-  const coverTop = 0.68;
-  const paperFrontZ = -0.074;
-  const printedFaceZ = paperFrontZ + 0.0008;
-  const coverGeometry = registry(new THREE.PlaneGeometry(coverWidth, coverHeight));
   const fallbackCoverTexture = textureFrom((context, w, h) => {
     context.fillStyle = '#eeebe4';
     context.fillRect(0, 0, w, h);
@@ -337,99 +267,58 @@ float welkinCoverageThreshold(vec2 localXY) {
       context.stroke();
     }
   }, 512, 560);
-  // A static, opaque diffusion layer is captured behind the clear front glass.
-  // It masks the rear archive rows without blurring the photograph or adding
-  // another transmission pass. Only the selected contents group renders it.
-  const diffuserTexture = textureFrom((context, w, h) => {
-    const pixels = context.createImageData(w, h);
-    let seed = 173;
-    for (let i = 0; i < pixels.data.length; i += 4) {
-      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-      const grain = ((seed >>> 24) / 255 - 0.5) * 3;
-      pixels.data[i] = 245 + grain;
-      pixels.data[i + 1] = 243 + grain;
-      pixels.data[i + 2] = 238 + grain;
-      pixels.data[i + 3] = 255;
-    }
-    context.putImageData(pixels, 0, 0);
-  }, 512, 512);
-  const diffuserMaterial = registry(addContentsCoverage(new THREE.MeshBasicMaterial({ map: diffuserTexture, toneMapped: false, transparent: false, depthTest: true, depthWrite: true })));
-  const diffuserGeometry = box(width - 0.14, height - 0.13, 0.008, diffuserMaterial, 0.003).geometry;
-  const detailPaperMaterial = registry(addContentsCoverage(new THREE.MeshBasicMaterial({ color: '#eeeae3', toneMapped: false, depthTest: true, depthWrite: true })));
-  const blankPaperTexture = textureFrom(context => { context.fillStyle = '#eeeae3'; context.fillRect(0, 0, 1, 1); }, 1, 1);
-  let diffuserTextureReady = false;
-  const frontCoverGeometry = box(width, height, 0.045, paperMaterial, 0.018).geometry;
-  const emptyPrintTexture = textureFrom(() => {}, 1, 1);
-  // A single hollow extrusion replaces four separate edge meshes per archive.
-  const frameShape = new THREE.Shape();
-  frameShape.moveTo(-width / 2, -height / 2);
-  frameShape.lineTo(width / 2, -height / 2);
-  frameShape.lineTo(width / 2, height / 2);
-  frameShape.lineTo(-width / 2, height / 2);
-  frameShape.closePath();
-  const aperture = new THREE.Path();
-  aperture.moveTo(-width / 2 + 0.036, -height / 2 + 0.036);
-  aperture.lineTo(-width / 2 + 0.036, height / 2 - 0.036);
-  aperture.lineTo(width / 2 - 0.036, height / 2 - 0.036);
-  aperture.lineTo(width / 2 - 0.036, -height / 2 + 0.036);
-  aperture.closePath();
-  frameShape.holes.push(aperture);
-  const frameGeometry = registry(new THREE.ExtrudeGeometry(frameShape, { depth: 0.26, bevelEnabled: false, steps: 1 }));
-  frameGeometry.translate(0, 0, -0.13);
-  const screwGeometry = registry(new THREE.CylinderGeometry(0.023, 0.023, 0.016, 12));
-  const printGeometry = registry(new THREE.PlaneGeometry(0.42, 1.28));
-  const captionGeometry = registry(new THREE.PlaneGeometry(coverWidth, 0.22));
-
-  for (let index = 0; index < buttons.length; index += 1) {
-    const group = new THREE.Group();
-    group.userData.index = index;
-    const base = new THREE.Vector3();
-    group.position.copy(base);
-    scene.add(group);
-
-    // The instance keeps its exterior for the entire open/close trajectory.
-    // This group contains only the contents revealed inside that same shell.
-    const detailGroup = new THREE.Group();
-    group.add(detailGroup);
-
-    const diffuser = new THREE.Mesh(diffuserGeometry, diffuserMaterial);
-    diffuser.position.z = -0.124;
-    detailGroup.add(diffuser);
-
-    const paper = box(0.50, 1.49, 0.022, detailPaperMaterial, 0.009);
-    paper.position.set(-0.825, 0, paperFrontZ - 0.011);
-    detailGroup.add(paper);
-    const photoPaper = box(1.49, 1.49, 0.014, detailPaperMaterial, 0.006);
-    photoPaper.position.set(0.285, 0, paperFrontZ - 0.007);
-    detailGroup.add(photoPaper);
-
-    const printMaterial = registry(addContentsCoverage(new THREE.MeshBasicMaterial({ map: blankPaperTexture, transparent: false, depthTest: true, depthWrite: true, toneMapped: false, side: THREE.FrontSide })));
-    const print = new THREE.Mesh(printGeometry, printMaterial);
-    print.position.set(-0.825, 0.02, printedFaceZ);
-    detailGroup.add(print);
-
-    // An opaque photo plate enters the transmission capture. It sits just
-    // behind the inner glass face, fitted without cropping the source image.
-    const coverMaterial = registry(addContentsCoverage(new THREE.MeshBasicMaterial({ map: fallbackCoverTexture, toneMapped: false, depthTest: true, depthWrite: true })));
-    const cover = new THREE.Mesh(coverGeometry, coverMaterial);
-    cover.position.set(0.285, coverTop - coverHeight / 2, printedFaceZ);
-    detailGroup.add(cover);
-    const captionMaterial = registry(addContentsCoverage(new THREE.MeshBasicMaterial({ map: blankPaperTexture, toneMapped: false, depthTest: true, depthWrite: true })));
-    const caption = new THREE.Mesh(captionGeometry, captionMaterial);
-    caption.position.set(0.285, -0.55, printedFaceZ);
-    detailGroup.add(caption);
-    for (const sign of [-1, 1]) {
-      const screw = new THREE.Mesh(screwGeometry, metal);
-      screw.rotation.x = Math.PI / 2;
-      screw.position.set(sign * (width / 2 - 0.095), -height / 2 + 0.1, 0.05);
-      detailGroup.add(screw);
-    }
-
-    const active = index === selected ? 1 : 0;
-    const record = { index, group, base, active, target: active, hover: 0, detailGroup, printMaterial, captionMaterial, captionMesh: caption, printReady: false, coverMaterial, coverMesh: cover };
-    archives.push(record);
-    applyArchive(record);
+  // The artwork is sampled inside the sleeve, at the end of a refracted ray.
+  // A record holds texture references, never a second stack of rendered faces.
+  const blankPaperTexture = textureFrom(context => { context.fillStyle = '#f8f6ef'; context.fillRect(0, 0, 1, 1); }, 1, 1);
+  const insertGeometry = registry(new THREE.BoxGeometry(width - .20, height - .20, .014));
+  insertGeometry.translate(0, 0, -.086);
+  const corners = insertGeometry.attributes.position;
+  const paperColors = new THREE.BufferAttribute(new Float32Array(corners.count * 3), 3);
+  for (let i = 0; i < corners.count; i++) {
+    const value = .67 + corners.getY(i) * .275;
+    paperColors.setXYZ(i, value * 1.018, value, value * .958);
   }
+  insertGeometry.setAttribute('color', paperColors);
+  const insertMaterial = registry(new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false }));
+  const paperFade = { value: 0 };
+  // Fade the backing into the studio before the surrounding row is culled.
+  insertMaterial.onBeforeCompile = shader => {
+    shader.uniforms.paperFade = paperFade;
+    shader.uniforms.roomColor = { value: background };
+    shader.fragmentShader = shader.fragmentShader.replace('#include <common>', '#include <common>\nuniform float paperFade; uniform vec3 roomColor;')
+      .replace('#include <color_fragment>', '#include <color_fragment>\ndiffuseColor.rgb = mix(diffuseColor.rgb, roomColor, paperFade);');
+  };
+  insertMaterial.customProgramCacheKey = () => 'welkin-backing-1';
+  for (let index = 0; index < buttons.length; index += 1) {
+    const record = { index, printMap: blankPaperTexture, printReady: false, coverMap: fallbackCoverTexture, aperture: new THREE.Vector4() };
+    const [w, h] = Array.isArray(posts[index]?.glassSize) ? posts[index].glassSize : [];
+    record.aspect = Number.isFinite(w / h) && w > 0 && h > 0 ? w / h : 0;
+    positionPrint(record, record.aspect || 16 / 9);
+    archives.push(record);
+  }
+
+  // Diffuse shadow on the studio sweep. It softens with distance and is
+  // visible only after the file clears its neighbours.
+  const extractedPose = new THREE.Group();
+  extractedPose.visible = false;
+  scene.add(extractedPose);
+  const shadeMap = textureFrom((ctx, w, h) => {
+    ctx.scale(w / 360, h / 300);
+    for (const [blur, opacity] of [[21, .21], [7, .12]]) {
+      ctx.shadowOffsetX = w;
+      ctx.shadowOffsetY = 0;
+      ctx.shadowBlur = blur * w / 360;
+      ctx.shadowColor = 'rgba(48, 57, 53,' + opacity + ')';
+      ctx.fillRect(-360 + 64, 66, 232, 168);
+    }
+  }, 512, 420);
+  const shadeMaterial = registry(new THREE.MeshBasicMaterial({ map: shadeMap, transparent: true, depthWrite: false, toneMapped: false }));
+  // Match the instanced shadow program used on the first frame. Some drivers
+  // otherwise defer a second shader compilation until the first extraction.
+  const shade = registry(new THREE.InstancedMesh(registry(new THREE.PlaneGeometry(3.6, 3)), shadeMaterial, 1));
+  shade.position.set(.016, -.099, -.24);
+  shade.renderOrder = -1;
+  extractedPose.add(shade);
 
   // One atlas supplies every top-edge title, regardless of how many physical
   // repeats appear on screen. Padding keeps adjacent titles out of the mipmaps.
@@ -451,7 +340,7 @@ float welkinCoverageThreshold(vec2 localXY) {
       context.fillText(title, x, y, atlasTileWidth - 32);
     });
   }, atlasWidth, atlasHeight);
-  const spineMaterial = registry(new THREE.MeshBasicMaterial({ map: spineAtlas, transparent: true, opacity: 0.24, depthTest: true, depthWrite: false, toneMapped: false, side: THREE.FrontSide, forceSinglePass: true }));
+  const spineMaterial = registry(new THREE.MeshBasicMaterial({ map: spineAtlas, transparent: true, opacity: 0.78, depthTest: true, depthWrite: false, toneMapped: false, side: THREE.FrontSide, forceSinglePass: true }));
   spineMaterial.onBeforeCompile = shader => {
     shader.vertexShader = shader.vertexShader.replace('#include <common>', '#include <common>\nattribute vec4 instanceAtlas;\nattribute float instanceTitleOpacity;\nvarying vec2 vArchiveUv;\nvarying float vTitleOpacity;');
     shader.vertexShader = shader.vertexShader.replace('#include <uv_vertex>', '#include <uv_vertex>\nvArchiveUv = uv * instanceAtlas.zw + instanceAtlas.xy;\nvTitleOpacity = instanceTitleOpacity;');
@@ -468,49 +357,32 @@ float welkinCoverageThreshold(vec2 localXY) {
   titleOpacityAttribute = new THREE.InstancedBufferAttribute(new Float32Array(poolCapacity), 1).setUsage(THREE.DynamicDrawUsage);
   spineGeometry.setAttribute('instanceTitleOpacity', titleOpacityAttribute);
 
-  const shellGeometry = registry(frontCoverGeometry.clone());
-  shellGeometry.translate(0, 0, 0.135);
-  const poolTabGeometry = registry(box(0.16, 0.045, 0.07, tabMaterial, 0.01).geometry.clone());
-  poolTabGeometry.translate(0.68, height / 2 + 0.006, -0.065);
-  // A warm opaque diffuser behind one instanced glass pass restores the body
-  // contrast of the reference without duplicating the detailed model 160 times.
-  const poolBackingGeometry = registry(box(width - 0.14, height - 0.13, 0.018, rearMaterial, 0.008).geometry.clone());
-  poolBackingGeometry.translate(0, 0, -0.075);
-  const poolBackingMaterial = registry(new THREE.MeshStandardMaterial({ color: '#b8a38a', roughness: 0.72, metalness: 0 }));
-  const poolShellMaterial = registry(new THREE.MeshPhysicalMaterial({ color: '#fff7ed', transmission: 0.84, thickness: 0.10, roughness: 0.19, ior: 1.46, attenuationColor: '#e4d8c9', attenuationDistance: 3, metalness: 0, envMapIntensity: 0.70, clearcoat: 0.36, clearcoatRoughness: 0.20 }));
-  detailMixAttribute = new THREE.InstancedBufferAttribute(new Float32Array(poolCapacity), 1).setUsage(THREE.DynamicDrawUsage);
-  contentsMixAttribute = new THREE.InstancedBufferAttribute(new Float32Array(poolCapacity), 1).setUsage(THREE.DynamicDrawUsage);
-  shellGeometry.setAttribute('instanceDetailMix', detailMixAttribute);
-  poolBackingGeometry.setAttribute('instanceContentsMix', contentsMixAttribute);
-  const clearColor = new THREE.Color('#fffdfa');
-  const clearAttenuation = new THREE.Color('#eee6df');
-  const clearColorRatio = new THREE.Vector3(clearColor.r / poolShellMaterial.color.r, clearColor.g / poolShellMaterial.color.g, clearColor.b / poolShellMaterial.color.b);
-  // Height tint adapted from RhineLabUI's array material (MIT, LBEILC).
-  // The local model is centred on Y=0, unlike the reference's base-origin mesh.
-  poolShellMaterial.onBeforeCompile = shader => {
-    shader.uniforms.uWelkinClearColorRatio = { value: clearColorRatio };
-    shader.uniforms.uWelkinClearAttenuation = { value: clearAttenuation };
-    shader.vertexShader = 'attribute float instanceDetailMix;\nvarying float vWelkinDetailMix;\nvarying float vWelkinPanelHeight;\n' + shader.vertexShader;
-    shader.vertexShader = shader.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nvWelkinPanelHeight = (position.y + 0.865) / 1.73;\nvWelkinDetailMix = instanceDetailMix;');
-    shader.fragmentShader = 'uniform vec3 uWelkinClearColorRatio;\nuniform vec3 uWelkinClearAttenuation;\nvarying float vWelkinDetailMix;\nvarying float vWelkinPanelHeight;\n' + shader.fragmentShader;
-    shader.fragmentShader = shader.fragmentShader.replace('#include <color_fragment>', '#include <color_fragment>\nvec3 welkinWarmTint = mix(vec3(0.52, 0.42, 0.32), vec3(1.0, 0.99, 0.97), smoothstep(0.03, 1.0, vWelkinPanelHeight));\ndiffuseColor.rgb *= mix(welkinWarmTint, uWelkinClearColorRatio, vWelkinDetailMix);');
-    shader.fragmentShader = shader.fragmentShader.replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor = mix(roughnessFactor, 0.006, vWelkinDetailMix);');
-    shader.fragmentShader = shader.fragmentShader.replace('#include <lights_physical_fragment>', '#include <lights_physical_fragment>\nmaterial.roughness = mix(material.roughness, max(0.006, geometryRoughness), vWelkinDetailMix);\n#ifdef USE_CLEARCOAT\nmaterial.clearcoat = mix(material.clearcoat, 0.24, vWelkinDetailMix);\nmaterial.clearcoatRoughness = mix(material.clearcoatRoughness, min(0.07 + geometryRoughness, 1.0), vWelkinDetailMix);\n#endif');
-    const transmissionChunk = THREE.ShaderChunk.transmission_fragment
-      .replace('material.transmission = transmission;', 'material.transmission = mix(transmission, 0.99, vWelkinDetailMix);')
-      .replace('material.thickness = thickness;', 'material.thickness = mix(thickness, 0.006, vWelkinDetailMix);')
-      .replace('material.attenuationDistance = attenuationDistance;', 'material.attenuationDistance = mix(attenuationDistance, 8.0, vWelkinDetailMix);')
-      .replace('material.attenuationColor = attenuationColor;', 'material.attenuationColor = mix(attenuationColor, uWelkinClearAttenuation, vWelkinDetailMix);');
-    shader.fragmentShader = shader.fragmentShader.replace('#include <transmission_fragment>', transmissionChunk);
-  };
-  poolShellMaterial.customProgramCacheKey = () => 'welkin-continuous-array-glass-v2';
-  poolBackingMaterial.onBeforeCompile = shader => {
-    shader.vertexShader = 'attribute float instanceContentsMix;\nvarying float vWelkinContentsMix;\nvarying vec2 vWelkinBackingXY;\n' + shader.vertexShader;
-    shader.vertexShader = shader.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nvWelkinContentsMix = instanceContentsMix;\nvWelkinBackingXY = transformed.xy;');
-    shader.fragmentShader = 'varying float vWelkinContentsMix;\nvarying vec2 vWelkinBackingXY;\n' + stableCoverageShader + shader.fragmentShader;
-    shader.fragmentShader = shader.fragmentShader.replace('#include <alphatest_fragment>', '#include <alphatest_fragment>\nif (vWelkinContentsMix >= 1.0) discard;\nif (vWelkinContentsMix > 0.0 && welkinCoverageThreshold(vWelkinBackingXY) < vWelkinContentsMix) discard;');
-  };
-  poolBackingMaterial.customProgramCacheKey = () => 'welkin-complementary-backing-v1';
+  // One convex glass sleeve per file. Depth testing keeps a single interface
+  // over the opaque inserts; the edge reflections need no extra scene pass.
+  const thickness = 0.292;
+  const shellGeometry = registry(new RoundedBoxGeometry(width, height, thickness, 1, 0.022));
+  glassAttribute = new THREE.InstancedBufferAttribute(new Float32Array(poolCapacity * 4), 4).setUsage(THREE.DynamicDrawUsage);
+  shellGeometry.setAttribute('instanceGlass', glassAttribute);
+  const poolShellMaterial = registry(new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: true,
+    uniforms: {
+      halfSize: { value: new THREE.Vector3(width / 2, height / 2, thickness / 2) },
+      lightShift: { value: pointerCurrent },
+      reflectionSpot: { value: reflectionSpot },
+      pixelScale: { value: pixelScale },
+      aperture: { value: new THREE.Vector4() },
+      printMap: { value: blankPaperTexture },
+      photoMap: { value: fallbackCoverTexture },
+      paperPattern: { value: fallbackCoverTexture },
+      photoMix: { value: 0 },
+    },
+    vertexShader: glassVertex,
+    fragmentShader: glassFragment,
+  }));
+  const poolTabGeometry = registry(new RoundedBoxGeometry(.17, .038, .061, 2, .009));
+  const tabWeight = new THREE.InstancedBufferAttribute(new Float32Array(poolCapacity), 1).setUsage(THREE.DynamicDrawUsage);
+  poolTabGeometry.setAttribute('tabWeight', tabWeight);
   const poolShadowMaterial = registry(new THREE.MeshBasicMaterial({ map: shadowTexture, transparent: true, depthWrite: false, opacity: 0.22, toneMapped: false }));
   function batch(geometry, material) {
     const mesh = new THREE.InstancedMesh(geometry, material, poolCapacity);
@@ -521,21 +393,24 @@ float welkinCoverageThreshold(vec2 localXY) {
     return mesh;
   }
   shellBatch = batch(shellGeometry, poolShellMaterial);
-  backingBatch = batch(poolBackingGeometry, poolBackingMaterial);
+  shellBatch.renderOrder = 1;
   hitBatch = batch(registry(new THREE.BoxGeometry(width, height, 0.30)), registry(new THREE.MeshBasicMaterial()));
   hitBatch.visible = false;
-  frameBatch = batch(frameGeometry, rimMaterial);
+  insertBatch = batch(insertGeometry, insertMaterial);
   tabBatch = batch(poolTabGeometry, tabMaterial);
+  tabBatch.renderOrder = 3;
   shadowBatch = batch(shadowGeometry, poolShadowMaterial);
   titleBatch = batch(spineGeometry, spineMaterial);
-  shellBatch.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(poolCapacity * 3).fill(1), 3).setUsage(THREE.DynamicDrawUsage);
+  titleBatch.renderOrder = 2;
+  // All surfaces share a pose. Upload one transform buffer for the whole file.
+  for (const mesh of [insertBatch, titleBatch, hitBatch]) mesh.instanceMatrix = shellBatch.instanceMatrix;
+  const restingTab = new THREE.Color('#c1a475');
+  const selectedTab = new THREE.Color('#b78b4c');
+  // Include instance colors in the program compiled before the first draw.
+  tabBatch.setColorAt(0, selectedTab);
   const poolMatrix = new THREE.Object3D();
   const poolShadowMatrix = new THREE.Object3D();
   const poolColor = new THREE.Color();
-
-  function modulo(value, period) {
-    return ((value % period) + period) % period;
-  }
 
   function cellKey(cell) { return `${cell.column}:${cell.row}`; }
   function articleAt(cell) { return articleIndexAt(cell, buttons.length, columnArticleOffset); }
@@ -551,7 +426,7 @@ float welkinCoverageThreshold(vec2 localXY) {
     const valley = 0.10 * Math.sin((row - shoulder.value) * 0.82 + columnDistance * 0.71) * (0.3 + 0.7 * columnStrength);
     let wave = 0;
     if (!reduced) {
-      for (const pulse of pulses) wave += selectionWave(Math.hypot(row - pulse.row, (column - pulse.column) * 2.2), (time - pulse.time) / 1000);
+      for (const pulse of pulses) wave += selectionWave(Math.hypot(row - pulse.row, (column - pulse.column) * 2.2), (time - pulse.time) * motionRate / 1000);
     }
     return shoulderHeight + valley + THREE.MathUtils.clamp(wave, -0.6, 0.6) * 0.11;
   }
@@ -576,114 +451,184 @@ float welkinCoverageThreshold(vec2 localXY) {
   }
 
   function detailMixes(extracted, cameraProgress, ready = 1) {
-    // The opaque contents finish their stable coverage transition while the
-    // exterior is still frosted; only then do fine glass reflections sharpen.
-    const contents = smooth((cameraProgress - 0.08) / 0.42) * smooth((extracted - 0.25) / 0.55) * ready;
-    const glass = smooth((cameraProgress - 0.40) / 0.55) * smooth(contents);
+    // The print appears only after its file begins to clear the surrounding row.
+    const contents = smooth((cameraProgress - 0.07) / 0.54) * smooth((extracted - 0.2) / 0.55) * ready;
+    const glass = smooth((cameraProgress - 0.25) / 0.65) * contents;
     return { contents, glass };
   }
 
-  function updatePool(time, blend) {
-    const regularAnchorColumn = Math.round(laneFocus.value);
-    const halfColumns = Math.floor(columns / 2);
-    const keepInspectedColumn = viewPhase !== 'overview' || extraction.value > 0 || inspection.value > 0;
-    // Resizing five columns to three must not evict the exterior of a detail
-    // opened from an outer column. Only the pool window moves, not the archive.
-    const anchorColumn = keepInspectedColumn
-      ? THREE.MathUtils.clamp(regularAnchorColumn, inspectionCell.column - halfColumns, inspectionCell.column + halfColumns)
-      : regularAnchorColumn;
+  const frustum = new THREE.Frustum();
+  const projection = new THREE.Matrix4();
+  const bounds = new THREE.Box3();
+  // Conservative extent includes the rounded lip, index tab and extraction tilt.
+  const extent = new THREE.Vector3(width + .12, height + .14, thickness + .26);
+  const liveCells = [];
+  const tabOffset = new THREE.Matrix4();
+  let pass = 0;
+  let shownKey = '';
+  let shownRecord;
+  let previewAlpha = 0;
+  const photo = { value: 0, velocity: 0 };
+
+  function bindArtwork(selectedKey, inspectedKey, blend, dt) {
+    // Fade the old file in its own slot. Never transfer a previous photograph
+    // to the next article while the decode is pending.
+    const inspecting = viewPhase !== 'overview';
+    const key = inspecting ? inspectedKey : selectedKey;
+    const record = archives[inspecting ? inspectionIndex : selected];
+    if (key !== shownKey && (inspecting || previewAlpha <= .022 || reduced)) {
+      shownRecord = record;
+      shownKey = key;
+      previewAlpha = 0;
+      // A cached photo already fades with the whole sleeve. If it arrives
+      // late, expose it separately over the already typeset insert.
+      photo.value = record.coverMap === fallbackCoverTexture ? 0 : 1;
+      photo.velocity = 0;
+    }
+    const ready = shownRecord?.printReady && shownRecord.coverMap !== fallbackCoverTexture;
+    const target = ready && shownKey === key && key === selectedKey ? .92 : 0;
+    previewAlpha += (target - previewAlpha) * (reduced ? 1 : Math.min(1, blend * (target ? 1.12 : 2)));
+    if (Math.abs(previewAlpha - target) < .003) previewAlpha = target;
+    const uniforms = poolShellMaterial.uniforms;
+    uniforms.aperture.value.copy(shownRecord.aperture);
+    uniforms.printMap.value = shownRecord.printMap;
+    uniforms.photoMap.value = shownRecord.coverMap;
+    const developing = spring(photo, ready ? 1 : 0, 18, dt);
+    uniforms.photoMix.value = photo.value;
+    mount.dataset.printMix = photo.value.toFixed(3);
+    return developing || previewAlpha !== target || shownKey !== key;
+  }
+
+  function updatePool(time, blend, dt) {
+    const half = Math.floor(columns / 2);
+    const regularColumn = Math.round(laneFocus.value);
+    const anchorColumn = viewPhase === 'overview' && !extraction.value ? regularColumn :
+      THREE.MathUtils.clamp(regularColumn, inspectionCell.column - half, inspectionCell.column + half);
     const anchorRow = Math.floor(shoulder.value);
     const selectedKey = cellKey(selectedCell);
     const inspectedKey = cellKey(inspectionCell);
     const mixes = detailMixes(extraction.value, inspection.value, readiness.value);
-    const count = columns * rows;
-    let slot = 0;
-    let moving = false;
-    const alive = new Set();
-    // Far columns and rows are submitted first for the translucent shell pass.
-    for (let c = Math.floor(columns / 2); c >= -Math.floor(columns / 2); c -= 1) {
-      for (let r = Math.floor(rows / 2) - 1; r >= -Math.floor(rows / 2); r -= 1) {
-        const cell = { column: anchorColumn + c, row: anchorRow + r };
-        const key = cellKey(cell);
-        const postIndex = articleAt(cell);
-        alive.add(key);
-        let state = cellStates.get(key);
-        if (!state) { state = { active: key === selectedKey ? 1 : 0, hover: 0, title: 0, titleFrom: 0, titleTarget: 0, titleStartedAt: time }; cellStates.set(key, state); }
-        const activeTarget = key === selectedKey ? 1 : 0;
+    let moving = bindArtwork(selectedKey, inspectedKey, blend, dt);
+    let titleOpacity = 0;
+    let count = 0;
+    pass++;
+    extractedPose.visible = false;
+    for (let c = -half; c <= half; c++) {
+      const column = anchorColumn + c;
+      for (let r = -rows / 2; r < rows / 2; r++) {
+        const row = anchorRow + r;
+        const key = column + ':' + row;
+        const chosen = key === selectedKey;
+        const inspected = key === inspectedKey;
+        let cell = cellStates.get(key);
+        if (!cell) {
+          cell = { column, row, key, active: chosen ? 1 : 0, hover: 0, title: 0, titleFrom: 0,
+            marker: { value: chosen ? 1 : 0, velocity: 0, since: null }, titleTarget: 0, titleStartedAt: time, worldPosition: new THREE.Vector3() };
+          cell.postIndex = articleAt(cell);
+          cellStates.set(key, cell);
+        }
+        cell.pass = pass;
+        liveCells[count++] = cell;
+        const activeTarget = chosen ? 1 : 0;
         const hoverTarget = viewPhase === 'overview' && key === hoverCellKey ? 1 : 0;
-        state.active = Math.abs(state.active - activeTarget) < 0.00035 ? activeTarget : state.active + (activeTarget - state.active) * blend;
-        state.hover = Math.abs(state.hover - hoverTarget) < 0.001 ? hoverTarget : state.hover + (hoverTarget - state.hover) * blend;
-        moving ||= state.active !== activeTarget || state.hover !== hoverTarget;
-        const titleTarget = viewPhase === 'overview' && key === titleVisibleKey ? 1 : 0;
-        moving = advanceTitleFade(state, titleTarget, time) || moving;
-        const extracted = key === inspectedKey ? extraction.value : 0;
-        const retreat = key === inspectedKey ? 0 : inspection.value;
-        const contentsMix = key === inspectedKey ? mixes.contents : 0;
-        const glassMix = key === inspectedKey ? mixes.glass : 0;
-        const y = baseY + surfaceAt(cell.column, cell.row, time) + state.active * 0.32 + extracted * 1.62 - retreat * 0.40 + state.hover * 0.03;
-        const liveScroll = key === inspectedKey ? THREE.MathUtils.lerp(shoulder.value, inspectionCell.anchorScroll ?? shoulder.value, extracted) : shoulder.value;
-        poolMatrix.position.set(cell.column * columnPitch, y, (liveScroll - cell.row) * rowPitch + extracted * 0.23 - retreat * 6.2);
-        poolMatrix.rotation.set(0, 0, 0);
-        poolMatrix.scale.setScalar(1);
-        poolMatrix.updateMatrix();
-        shellBatch.setMatrixAt(slot, poolMatrix.matrix);
-        backingBatch.setMatrixAt(slot, poolMatrix.matrix);
-        hitBatch.setMatrixAt(slot, poolMatrix.matrix);
-        frameBatch.setMatrixAt(slot, poolMatrix.matrix);
-        tabBatch.setMatrixAt(slot, poolMatrix.matrix);
-        titleBatch.setMatrixAt(slot, poolMatrix.matrix);
-        poolColor.setScalar(1 + state.hover * 0.10 + state.active * 0.025);
-        shellBatch.setColorAt(slot, poolColor);
-        atlasAttribute.setXYZW(slot, (postIndex % atlasColumns) * atlasTileWidth / atlasWidth, 1 - (Math.floor(postIndex / atlasColumns) + 1) * atlasTileHeight / atlasHeight, atlasTileWidth / atlasWidth, atlasTileHeight / atlasHeight);
-        const centralInk = cell.column === 0 ? 0.68 * Math.exp(-0.5 * ((cell.row - shoulder.value) / 4.2) ** 2) : 0;
-        titleOpacityAttribute.setX(slot, cell.column === 0 ? centralInk : state.title);
-        detailMixAttribute.setX(slot, glassMix);
-        contentsMixAttribute.setX(slot, contentsMix);
-        poolCells[slot] = { ...cell, postIndex, key, detailed: contentsMix > 0, worldPosition: poolMatrix.position.clone() };
-        slot += 1;
+        cell.active = Math.abs(cell.active - activeTarget) < .001 ? activeTarget : cell.active + (activeTarget - cell.active) * blend;
+        const hoverBlend = reduced ? 1 : 1 - Math.exp(-(hoverTarget ? 9 : 14) * dt);
+        cell.hover = Math.abs(cell.hover - hoverTarget) < .002 ? hoverTarget : cell.hover + (hoverTarget - cell.hover) * hoverBlend;
+        moving = updateMarker(cell.marker, hoverTarget, chosen, time, dt / motionRate, reduced) || moving;
+        moving ||= cell.active !== activeTarget || cell.hover !== hoverTarget;
+        moving = advanceTitleFade(cell, viewPhase === 'overview' && key === titleVisibleKey ? 1 : 0, time) || moving;
+        titleOpacity = Math.max(titleOpacity, cell.title);
+        const extracted = inspected ? extraction.value : 0;
+        const retreat = inspected ? 0 : inspection.value;
+        const contents = inspected ? mixes.contents : 0;
+        const preview = key === shownKey ? previewAlpha : 0;
+        cell.clarity = preview + (1 - preview) * contents;
+        cell.detailed = contents > 0;
+        cell.retreat = retreat;
+        cell.turn = extracted * (1 - inspection.value);
+        const y = baseY + surfaceAt(column, row, time) + cell.active * .40 + extracted * liftHeight - retreat * .33 + cell.hover * .008;
+        const liveScroll = inspected ? THREE.MathUtils.lerp(shoulder.value, inspectionCell.anchorScroll ?? shoulder.value, extracted) : shoulder.value;
+        cell.worldPosition.set(column * columnPitch, y, (liveScroll - row) * rowPitch + smooth((extracted - .82) / .18) * .36);
+        if (inspected) {
+          extractedPose.position.copy(cell.worldPosition);
+          extractedPose.rotation.set(-.046 * cell.turn, -.045 * cell.turn, -.016 * cell.turn);
+          extractedPose.visible = cell.detailed;
+        }
       }
     }
-    for (const key of cellStates.keys()) if (!alive.has(key)) cellStates.delete(key);
-    // Stable, continuous contact shadows for the archive lanes. Repeating a
-    // blurred blob under every moving plate creates dark bands whose overlaps
-    // pulse as the pool recycles; these five strips do not follow scroll rows.
+    liveCells.length = count;
+    for (const [key, cell] of cellStates) if (cell.pass !== pass) cellStates.delete(key);
+    shadeMaterial.opacity = mixes.glass;
     let shadowSlot = 0;
-    for (let column = -Math.floor(columns / 2); column <= Math.floor(columns / 2); column += 1) {
-      poolShadowMatrix.position.set((anchorColumn + column) * columnPitch + 0.08, -0.009, -inspection.value * 6.2);
+    for (let column = -half; column <= half; column++) {
+      poolShadowMatrix.position.set((anchorColumn + column) * columnPitch + .08, -.009, 0);
       poolShadowMatrix.rotation.set(-Math.PI / 2, 0, 0);
       poolShadowMatrix.scale.set(3.1, rows * rowPitch + 6, 1);
       poolShadowMatrix.updateMatrix();
       shadowBatch.setMatrixAt(shadowSlot++, poolShadowMatrix.matrix);
     }
-    // Only the extracted archive needs its own moving contact shadow.
-    const extractedCell = poolCells.find(cell => cell?.key === inspectedKey);
-    const liftedShadow = extractedCell ? smooth(extraction.value) : 0;
-    poolShadowMatrix.position.set((extractedCell?.worldPosition.x || 0) + 0.08, -0.008, (extractedCell?.worldPosition.z || 0) - 0.1);
-    poolShadowMatrix.scale.set(3.25 * liftedShadow, 1.2 * liftedShadow, 1);
-    poolShadowMatrix.updateMatrix();
-    shadowBatch.setMatrixAt(shadowSlot++, poolShadowMatrix.matrix);
     shadowBatch.count = shadowSlot;
+    paperFade.value = smooth((inspection.value - .2) / .68);
+    poolShadowMaterial.opacity = .22 * (1 - smooth(inspection.value / .84));
+    shadowBatch.visible = poolShadowMaterial.opacity > .001;
     shadowBatch.instanceMatrix.needsUpdate = true;
     mount.dataset.shadowCount = String(shadowSlot);
-    for (const mesh of [shellBatch, backingBatch, hitBatch, frameBatch, tabBatch, titleBatch]) {
-      mesh.count = count;
-      mesh.instanceMatrix.needsUpdate = true;
+    mount.dataset.poolCount = String(count);
+    mount.dataset.contentsMix = mixes.contents.toFixed(3);
+    mount.dataset.glassMix = mixes.glass.toFixed(3);
+    mount.dataset.titleHoverOpacity = titleOpacity.toFixed(3);
+    return moving;
+  }
+
+  function submitVisible() {
+    camera.updateMatrixWorld();
+    projection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    frustum.setFromProjectionMatrix(projection);
+    let slot = 0, tabs = 0;
+    // Compact after the camera settles for this frame. Drawing and picking use
+    // the same dense instance order, including on resize and mid-flight reversal.
+    // Work from far to near. The back insert occludes deep layers, while
+    // the slivers between inserts transmit the neighbouring glass and cover.
+    for (let k = liveCells.length - 1; k >= 0; k--) {
+      const cell = liveCells[k];
+      bounds.setFromCenterAndSize(cell.worldPosition, extent);
+      if (!frustum.intersectsBox(bounds) || cell.retreat >= .94) continue;
+      poolMatrix.position.copy(cell.worldPosition);
+      poolMatrix.rotation.set(-.046 * cell.turn, -.045 * cell.turn, -.016 * cell.turn);
+      poolMatrix.updateMatrix();
+      shellBatch.setMatrixAt(slot, poolMatrix.matrix);
+      // A fixed-size insert settles into the top lip. Vary its reflection and
+      // depth instead of flattening a solid object into a one-pixel sliver.
+      const strength = cell.marker.value;
+      const weight = strength * strength * (3 - 2 * strength) * (1 - smooth(cell.retreat / .56));
+      if (weight > .002) {
+        tabOffset.makeTranslation(.68, height / 2 - .010 + .021 * strength, -.067);
+        tabOffset.premultiply(poolMatrix.matrix);
+        tabBatch.setMatrixAt(tabs, tabOffset);
+        tabWeight.setX(tabs, weight);
+        tabBatch.setColorAt(tabs++, poolColor.copy(restingTab).lerp(selectedTab, cell.active));
+      }
+      const index = cell.postIndex;
+      atlasAttribute.setXYZW(slot, (index % atlasColumns) * atlasTileWidth / atlasWidth, 1 - (Math.floor(index / atlasColumns) + 1) * atlasTileHeight / atlasHeight, atlasTileWidth / atlasWidth, atlasTileHeight / atlasHeight);
+      const centralInk = .23 * Math.exp(-.5 * ((cell.row - shoulder.value) / 3) ** 2) + .77 * cell.active;
+      titleOpacityAttribute.setX(slot, Math.max(cell.column === 0 ? centralInk : 0, cell.title) * (1 - inspection.value));
+      glassAttribute.setXYZW(slot, cell.clarity, .58 * cell.hover + .4 * cell.active, cell.retreat, (index * 7 % 13) / 13);
+      poolCells[slot++] = cell;
     }
-    shellBatch.instanceColor.needsUpdate = true;
-    shellBatch.boundingSphere = null;
+    poolCells.length = slot;
+    tabWeight.needsUpdate = true;
+    tabBatch.count = tabs;
+    tabBatch.instanceMatrix.needsUpdate = true;
+    if (tabBatch.instanceColor) tabBatch.instanceColor.needsUpdate = true;
+    for (const mesh of [shellBatch, hitBatch, insertBatch, titleBatch]) mesh.count = slot;
+    titleBatch.visible = inspection.value < .995;
+    shellBatch.instanceMatrix.needsUpdate = true;
     hitBatch.boundingSphere = null;
     atlasAttribute.needsUpdate = true;
     titleOpacityAttribute.needsUpdate = true;
-    detailMixAttribute.needsUpdate = true;
-    contentsMixAttribute.needsUpdate = true;
-    mount.dataset.poolCount = String(count);
-    mount.dataset.visibleShellCount = String(count);
-    mount.dataset.contentsMix = mixes.contents.toFixed(3);
-    mount.dataset.glassMix = mixes.glass.toFixed(3);
-    let titleOpacity = 0;
-    for (const state of cellStates.values()) titleOpacity = Math.max(titleOpacity, state.title);
-    mount.dataset.titleHoverOpacity = titleOpacity.toFixed(3);
-    return moving;
+    glassAttribute.needsUpdate = true;
+    mount.dataset.visibleShellCount = String(slot);
+    mount.dataset.visibleArchiveCount = String(slot);
   }
 
   function smooth(value) {
@@ -691,35 +636,11 @@ float welkinCoverageThreshold(vec2 localXY) {
     return t * t * t * (10 - 15 * t + 6 * t * t);
   }
 
-  // Exact critically damped integration preserves velocity when a user reverses
-  // opening or closing. No queued tweens or reconstructed endpoint animations.
   function spring(state, target, rate, dt) {
-    if (reduced) { state.value = target; state.velocity = 0; return false; }
-    const offset = state.value - target;
-    const exponential = Math.exp(-rate * dt);
-    const step = (state.velocity + rate * offset) * dt;
-    state.value = target + (offset + step) * exponential;
-    state.velocity = (state.velocity - rate * step) * exponential;
-    if (Math.abs(state.value - target) < 0.0006 && Math.abs(state.velocity) < 0.0015) {
-      state.value = target;
-      state.velocity = 0;
-      return false;
-    }
-    return true;
+    return advanceSpring(state, target, rate, dt, reduced);
   }
 
-  function springFocus(target, dt) {
-    let moving = false;
-    for (const axis of ['x', 'y', 'z']) {
-      const state = { value: focus[axis], velocity: focusVelocity[axis] };
-      moving = spring(state, target[axis], 6.2, dt) || moving;
-      focus[axis] = state.value;
-      focusVelocity[axis] = state.velocity;
-    }
-    return moving;
-  }
-
-  // A standing wave shoulder supplies the scene's layered silhouette even when
+  // A standing wave supplies the scene's layered silhouette even when
   // no input occurs. Its centre migrates continuously between rows and columns.
   function standingWave(distance) {
     const age = 1.51 - 0.065 * Math.abs(distance);
@@ -730,43 +651,27 @@ float welkinCoverageThreshold(vec2 localXY) {
   }
 
   function selectionWave(distance, age) {
-    if (age < 0 || age > 3.2) return 0;
-    const t = Math.max(0, Math.min(1, age / 0.2));
+    if (age < 0 || age > 1.35) return 0;
+    const t = Math.max(0, Math.min(1, age / 0.13));
     const onset = t * t * t * (10 - 15 * t + 6 * t * t);
-    const travelled = distance - age * 8;
-    return 0.8 * onset * Math.exp(-age * 1.15) * Math.cos(travelled * 0.58) * Math.exp(-0.5 * (travelled / 3.4) ** 2);
-  }
-
-  function applyArchive(record, time = performance.now()) {
-    const cell = record.index === inspectionIndex ? inspectionCell : nearestCellFor(record.index);
-    const state = cellStates.get(cellKey(cell));
-    const a = state?.active ?? (cellKey(cell) === cellKey(selectedCell) ? 1 : 0);
-    const extracted = record.index === inspectionIndex ? extraction.value : 0;
-    const liveScroll = THREE.MathUtils.lerp(shoulder.value, inspectionCell.anchorScroll ?? shoulder.value, extracted);
-    record.base.set(cell.column * columnPitch, baseY, (liveScroll - cell.row) * rowPitch);
-    const surfaceHeight = surfaceAt(cell.column, cell.row, time);
-    record.group.position.set(record.base.x, baseY + surfaceHeight + a * 0.32 + extracted * 1.62 + (state?.hover || 0) * 0.03, record.base.z + extracted * 0.23);
-    // Every shell stays parallel, including the high point of the standing wave.
-    record.group.rotation.set(0, 0, 0);
-    const mix = record.index === inspectionIndex ? detailMixes(extracted, inspection.value, readiness.value).contents : 0;
-    record.group.visible = mix > 0;
-    record.detailGroup.visible = mix > 0;
-    if (record.index === inspectionIndex) {
-      contentsCoverage.value = mix;
-      contentsOrigin.value.copy(record.group.position);
-    }
+    const travelled = distance - age * 10;
+    return 0.68 * onset * Math.exp(-age * 2.5) * smooth((1.35 - age) / 0.4) * Math.cos(travelled * 0.58) * Math.exp(-0.5 * (travelled / 3.4) ** 2);
   }
 
   function qualityProfile(crisp) {
-    const cap = crisp ? (mobileView ? 1.5 : 2) : (mobileView ? 1.05 : 1.25);
-    const pixelBudget = crisp ? (mobileView ? 4000000 : 3840 * 2160) : 2250000;
+    const cap = crisp || !lowThroughput ? 2 : (mobileView ? 1.25 : 1.5);
+    // Drop resolution only during movement on a consistently slow renderer.
+    // Never resize mid-flight, and always resolve to native quality at rest.
+    const pixelBudget = crisp ? (mobileView ? 4000000 : 3840 * 2160)
+      : lowThroughput ? (mobileView ? 325000 : 410000) : 2250000;
     const dpr = Math.min(window.devicePixelRatio || 1, cap, Math.sqrt(pixelBudget / Math.max(1, renderWidth * renderHeight)), maximumBufferWidth / Math.max(1, renderWidth), maximumBufferHeight / Math.max(1, renderHeight));
-    return { dpr, transmission: crisp ? (viewPhase === 'open' ? 1 : 0.65) : 0.55, name: crisp ? 'crisp' : 'balanced' };
+    return { dpr, name: crisp ? 'crisp' : 'balanced' };
   }
 
   function publishDrawingBuffer() {
     const width = renderingContext.drawingBufferWidth;
     const height = renderingContext.drawingBufferHeight;
+    pixelScale.set(2 / Math.max(width, 1), 2 / Math.max(height, 1));
     mount.dataset.drawingBufferWidth = String(width);
     mount.dataset.drawingBufferHeight = String(height);
     mount.dataset.drawingBufferPixels = String(width * height);
@@ -806,6 +711,10 @@ float welkinCoverageThreshold(vec2 localXY) {
       return;
     }
     if (!rafCycleActive || !Number.isFinite(interval) || interval <= 0) return;
+    if (!lowThroughput && moving && interval < 300) {
+      slowFrames = interval > 38 ? slowFrames + 1 : Math.max(0, slowFrames - 1);
+      if (slowFrames >= 3) lowThroughput = true;
+    }
     rafIntervals[rafCursor] = interval;
     rafCursor = (rafCursor + 1) % rafIntervals.length;
     rafWindowSize = Math.min(rafWindowSize + 1, rafIntervals.length);
@@ -817,9 +726,8 @@ float welkinCoverageThreshold(vec2 localXY) {
   }
 
   function applyQuality(profile) {
-    if (appliedQuality && Math.abs(appliedQuality.dpr - profile.dpr) < 0.01 && appliedQuality.transmission === profile.transmission) return;
+    if (appliedQuality && Math.abs(appliedQuality.dpr - profile.dpr) < 0.01) return;
     renderer.setPixelRatio(profile.dpr);
-    renderer.transmissionResolutionScale = profile.transmission;
     appliedQuality = { ...profile };
     qualityChangeCount += 1;
     mount.dataset.qualityChangeCount = String(qualityChangeCount);
@@ -834,8 +742,8 @@ float welkinCoverageThreshold(vec2 localXY) {
 
   function lockTransitionQuality() {
     cancelQualityRestore();
-    // Reversals inherit the current buffers. No resize or transmission FBO
-    // allocation is triggered by an opening/closing velocity threshold.
+    if (!qualityLocked && !reduced) applyQuality(qualityProfile(false));
+    // Reversals inherit the current drawing buffer until motion settles.
     qualityLocked = true;
     mount.dataset.qualityLocked = 'true';
   }
@@ -843,7 +751,7 @@ float welkinCoverageThreshold(vec2 localXY) {
   function restoreCrispAfterRest() {
     if (qualityLocked || qualityRestoreTimer || pointerStart || touchGestures?.isActive() || !visible()) return;
     const profile = qualityProfile(true);
-    if (appliedQuality && Math.abs(profile.dpr - appliedQuality.dpr) < 0.01 && profile.transmission === appliedQuality.transmission) return;
+    if (appliedQuality && Math.abs(profile.dpr - appliedQuality.dpr) < 0.01) return;
     qualityRestoreTimer = setTimeout(() => {
       qualityRestoreTimer = 0;
       if (disposed || qualityLocked || pointerStart || touchGestures?.isActive() || !visible() || (viewPhase !== 'overview' && viewPhase !== 'open')) return;
@@ -852,22 +760,35 @@ float welkinCoverageThreshold(vec2 localXY) {
     }, 220);
   }
 
+  function releaseLabel(record) {
+    labelCache.delete(record);
+    const map = record.printMap;
+    if (map !== blankPaperTexture) {
+      textures.delete(map);
+      map.dispose();
+      record.printMap = blankPaperTexture;
+    }
+    record.printReady = false;
+  }
+
   function prepareLabel(record) {
-    if (!record || record.printReady || disposed || mount.dataset.webgl !== 'ready') return;
+    if (!record || disposed || mount.dataset.webgl !== 'ready') return;
+    if (record.printReady) {
+      labelCache.delete(record);
+      labelCache.add(record);
+      return;
+    }
+    // One full-resolution sheet at a time, plus two recently inspected ones.
+    if (labelCache.size >= 3) releaseLabel(labelCache.values().next().value);
     try {
-      const texture = makePrint(record.index, posts[record.index]?.date);
-      const caption = makeCaption(record.index);
+      const texture = textureFrom(ctx => drawPrint(ctx, posts[record.index] || {}, record.index, record.layout), sheetWidth, sheetHeight);
+      record.printMap = texture;
       renderer.initTexture(texture);
-      renderer.initTexture(caption);
-      // The placeholder already compiled USE_MAP; replacing a pre-uploaded map
-      // does not change the material's shader defines during the animation.
-      record.printMaterial.map = texture;
-      record.captionMaterial.map = caption;
-      record.printReady = true;
     } catch (_) {
-      record.printReady = true;
       mount.dataset.labelWarmup = 'failed';
     }
+    record.printReady = true;
+    labelCache.add(record);
   }
 
   function coverSources(index) {
@@ -892,19 +813,29 @@ float welkinCoverageThreshold(vec2 localXY) {
     return [...new Set(sources)];
   }
 
-  function coverPlaneScale(imageWidth, imageHeight) {
-    const imageAspect = imageWidth / imageHeight;
-    const plateAspect = coverWidth / coverHeight;
-    return imageAspect > plateAspect ? { x: 1, y: plateAspect / imageAspect } : { x: imageAspect / plateAspect, y: 1 };
+  function positionPrint(record, ratio) {
+    if (record.ratio === ratio) return;
+    record.ratio = ratio;
+    const layout = record.layout = printLayout(ratio);
+    const { x, y, w, h } = layout;
+    record.aperture.set(x / sheetWidth, 1 - (y + h) / sheetHeight, w / sheetWidth, h / sheetHeight);
+    if (record.printReady) {
+      releaseLabel(record);
+      if (record.index === activeCoverIndex) prepareLabel(record);
+    }
+  }
+
+  function publishLayout(record) {
+    mount.dataset.printLayout = record.layout.portrait ? 'portrait' : record.layout.wide ? 'panorama' : 'landscape';
   }
 
   function assignCover(record, entry) {
-    record.coverMaterial.map = entry.texture || fallbackCoverTexture;
-    const scale = entry.status === 'ready' ? coverPlaneScale(entry.width, entry.height) : { x: 1, y: 1 };
-    record.coverMesh.scale.set(scale.x, scale.y, 1);
-    const displayedHeight = coverHeight * scale.y;
-    record.coverMesh.position.y = coverTop - displayedHeight / 2;
-    record.captionMesh.position.y = Math.max(-0.58, coverTop - displayedHeight - 0.17);
+    record.coverMap = entry.texture || fallbackCoverTexture;
+    const ready = entry.status === 'ready';
+    positionPrint(record, ready ? entry.width / entry.height : record.aspect || 16 / 9);
+    if (record.index === activeCoverIndex) {
+      publishLayout(record);
+    }
   }
 
   async function loadBoundedCover(url, entry) {
@@ -913,26 +844,41 @@ float welkinCoverageThreshold(vec2 localXY) {
     const timeout = setTimeout(() => controller.abort(), 12000);
     let objectUrl = '';
     try {
-      // Anonymous CORS also works for the preferred same-origin build cache.
-      // A hard byte limit prevents a raw 100 MB source from being downloaded.
-      const response = await fetch(url, { mode: 'cors', credentials: 'omit', signal: controller.signal, cache: 'force-cache' });
-      if (!response.ok) throw new Error('Cover response failed');
-      const maxBytes = 8 * 1024 * 1024;
-      const advertised = Number(response.headers.get('content-length'));
-      if (advertised > maxBytes) { controller.abort(); throw new Error('Cover exceeds byte budget'); }
-      if (!response.body) throw new Error('Cover stream is unavailable');
-      const reader = response.body.getReader();
-      const chunks = [];
-      let bytes = 0;
-      while (true) {
-        const next = await reader.read();
-        if (next.done) break;
-        bytes += next.value.byteLength;
-        if (bytes > maxBytes) { controller.abort(); throw new Error('Cover exceeds byte budget'); }
-        chunks.push(next.value);
+      const resolved = new URL(url, location.href);
+      const sameOrigin = resolved.origin === location.origin;
+      // Only generated, size-bounded WebPs already loaded by this document can
+      // use its decoded-image cache. Keep a separate Image for the texture:
+      // the visible crossfade layers change src when selecting another article.
+      const generatedCover = sameOrigin && !resolved.search && !resolved.hash &&
+        /\/assets\/welkin\/covers\/[a-f0-9]{64}\.webp$/.test(resolved.pathname);
+      const loadedCover = generatedCover && ['cover-a', 'cover-b'].some(id => {
+        const image = document.getElementById(id);
+        return image?.complete && image.naturalWidth > 0 && image.naturalHeight > 0 &&
+          image.naturalWidth * image.naturalHeight <= 24000000 &&
+          image.crossOrigin === 'anonymous' && (image.currentSrc || image.src) === resolved.href;
+      });
+      if (!loadedCover) {
+        // External originals and other local images retain the streamed byte
+        // limit, so a raw 100 MB source cannot be downloaded by the WebGL path.
+        const response = await fetch(url, { mode: 'cors', credentials: sameOrigin ? 'same-origin' : 'omit', signal: controller.signal, cache: 'default' });
+        if (!response.ok) throw new Error('Cover response failed');
+        const maxBytes = 8 * 1024 * 1024;
+        const advertised = Number(response.headers.get('content-length'));
+        if (advertised > maxBytes) { controller.abort(); throw new Error('Cover exceeds byte budget'); }
+        if (!response.body) throw new Error('Cover stream is unavailable');
+        const reader = response.body.getReader();
+        const chunks = [];
+        let bytes = 0;
+        while (true) {
+          const next = await reader.read();
+          if (next.done) break;
+          bytes += next.value.byteLength;
+          if (bytes > maxBytes) { controller.abort(); throw new Error('Cover exceeds byte budget'); }
+          chunks.push(next.value);
+        }
+        const blob = new Blob(chunks, { type: response.headers.get('content-type') || 'image/jpeg' });
+        objectUrl = URL.createObjectURL(blob);
       }
-      const blob = new Blob(chunks, { type: response.headers.get('content-type') || 'image/jpeg' });
-      objectUrl = URL.createObjectURL(blob);
       const image = new Image();
       image.crossOrigin = 'anonymous';
       image.decoding = 'async';
@@ -940,7 +886,7 @@ float welkinCoverageThreshold(vec2 localXY) {
         image.onload = resolve;
         image.onerror = () => reject(new Error('Cover decode failed'));
         controller.signal.addEventListener('abort', () => reject(new Error('Cover request cancelled')), { once: true });
-        image.src = objectUrl;
+        image.src = objectUrl || resolved.href;
       });
       image.onload = null;
       image.onerror = null;
@@ -961,7 +907,7 @@ float welkinCoverageThreshold(vec2 localXY) {
     entry.cancelled = true;
     entry.cancel?.();
     if (entry.texture) {
-      for (const record of archives) if (record.coverMaterial.map === entry.texture) assignCover(record, { status: 'none', texture: fallbackCoverTexture });
+      for (const record of archives) if (record.coverMap === entry.texture) assignCover(record, { status: 'none', texture: fallbackCoverTexture });
       textures.delete(entry.texture);
       entry.texture.dispose();
     }
@@ -994,7 +940,7 @@ float welkinCoverageThreshold(vec2 localXY) {
           if (disposed || entry.cancelled || coverCache.get(key) !== entry || mount.dataset.webgl !== 'ready') return entry;
           const texture = new THREE.Texture(image);
           texture.colorSpace = THREE.SRGBColorSpace;
-          texture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+          texture.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
           texture.needsUpdate = true;
           try { renderer.initTexture(texture); }
           catch (error) { texture.dispose(); throw error; }
@@ -1018,6 +964,7 @@ float welkinCoverageThreshold(vec2 localXY) {
     if (coverWarmTimer) clearTimeout(coverWarmTimer);
     coverWarmTimer = 0;
     activeCoverIndex = index;
+    publishLayout(archives[index]);
     const generation = ++coverGeneration;
     const sources = coverSources(index);
     if (!sources.length) {
@@ -1034,6 +981,7 @@ float welkinCoverageThreshold(vec2 localXY) {
         if (disposed || generation !== coverGeneration || activeCoverIndex !== index || entry.cancelled || mount.dataset.webgl !== 'ready') return;
         assignCover(archives[index], entry);
         stage.dataset.glassCover = entry.status === 'ready' ? 'ready' : entry.status === 'none' ? 'none' : 'fallback';
+        if (!archives[index].printReady) scheduleWarmup(true);
         invalidate();
       });
     };
@@ -1062,15 +1010,19 @@ float welkinCoverageThreshold(vec2 localXY) {
     const run = () => {
       prewarmHandle = null;
       if (disposed || mount.dataset.webgl !== 'ready') return;
-      if (!diffuserTextureReady) {
-        try { renderer.initTexture(diffuserTexture); diffuserTextureReady = true; }
-        catch (_) { mount.dataset.diffuserWarmup = 'failed'; }
-      }
-      prepareLabel(archives[inspectionIndex]);
+      const label = archives[viewPhase === 'overview' ? selected : inspectionIndex];
+      const wasReady = label.printReady;
+      // The decoded aspect ratio sets the aperture. Avoid uploading a
+      // provisional full-size insert on every step through the shelf.
+      if (stage.dataset.glassCover !== 'loading' || (viewPhase !== 'overview' && label.aspect)) prepareLabel(label);
+      if (!wasReady && label.printReady) invalidate();
       if (!prewarmPromise) {
         mount.dataset.prewarm = 'pending';
         try {
-          prewarmPromise = renderer.compileAsync(archives[inspectionIndex].group, camera, scene);
+          renderer.initTexture(shadeMap);
+          // Compile the shelf and its printed insert in parallel. Reading a
+          // first-use program log during a lift can block an entire frame.
+          prewarmPromise = renderer.compileAsync(scene, camera);
         } catch (error) {
           prewarmPromise = Promise.reject(error);
         }
@@ -1081,14 +1033,9 @@ float welkinCoverageThreshold(vec2 localXY) {
         }).finally(() => {
           prewarmComplete = true;
           if (disposed || mount.dataset.webgl !== 'ready') return;
-          if (viewPhase === 'overview') { readiness.value = archives[inspectionIndex].printReady ? 1 : 0; readiness.velocity = 0; }
+          if (viewPhase === 'overview' && reduced) { readiness.value = archives[selected].printReady ? 1 : 0; readiness.velocity = 0; }
           invalidate();
         });
-      }
-      if (viewPhase === 'overview') {
-        while (warmupCursor < archives.length && archives[warmupCursor].printReady) warmupCursor += 1;
-        if (warmupCursor < archives.length) { prepareLabel(archives[warmupCursor]); warmupCursor += 1; }
-        if (warmupCursor < archives.length) scheduleWarmup();
       }
     };
     if (!priority && typeof window.requestIdleCallback === 'function') prewarmHandle = { idle: true, id: window.requestIdleCallback(run, { timeout: 350 }) };
@@ -1099,31 +1046,29 @@ float welkinCoverageThreshold(vec2 localXY) {
     let moving = false;
     let remaining = dt;
     const maxStep = Math.max(1 / 120, dt / 32);
-    // Use actual elapsed time in small substeps rather than losing time after a
-    // slow frame. The analytical springs retain velocity during reversals.
+    // Substep the frame delta, bounding a long stall so the next frame
+    // cannot skip the whole trajectory. Reversals retain the live velocity.
     while (remaining > 0.000001) {
       const step = Math.min(remaining, maxStep);
-      moving = spring(shoulder, selectedCell.row, 5, step) || moving;
+      moving = spring(shoulder, selectedCell.row + dragOffset, dragOffset ? 31 : 13.8, step) || moving;
       moving = spring(laneFocus, 0, 4, step) || moving;
-      const liftTarget = viewIntent || inspection.value > 0.075 ? 1 : 0;
-      moving = spring(extraction, liftTarget, 4.9, step) || moving;
-      const cameraTarget = viewIntent ? smooth((extraction.value - 0.15) / 0.66) : 0;
-      moving = spring(inspection, cameraTarget, 4.6, step) || moving;
-      const readyTarget = prewarmComplete && archives[inspectionIndex]?.printReady ? 1 : 0;
-      moving = spring(readiness, readyTarget, 8, step) || moving;
+      moving = advanceTravel(travel, viewIntent, step, reduced) || moving;
+      extraction.value = liftAt(travel.value);
+      inspection.value = turnAt(travel.value);
+      const readyTarget = prewarmComplete && archives[viewPhase === 'overview' ? selected : inspectionIndex]?.printReady ? 1 : 0;
+      moving = spring(readiness, readyTarget, 13, step) || moving;
       remaining -= step;
     }
     return moving;
   }
 
   function visible() {
-    return inView && !externallyPaused && !document.hidden && !disposed && mount.getBoundingClientRect().height > 0;
+    return inView && !externallyPaused && !document.hidden && !disposed && !mount.hidden && !homeView?.hidden;
   }
 
   function invalidate() {
     cancelQualityRestore();
-    if (idleTimer) { clearTimeout(idleTimer); idleTimer = 0; }
-    if (!frame && visible()) frame = requestAnimationFrame(render);
+    if (prewarmComplete && !frame && visible()) frame = requestAnimationFrame(render);
   }
 
   function render(time) {
@@ -1131,55 +1076,82 @@ float welkinCoverageThreshold(vec2 localXY) {
     if (!visible()) { previousTime = 0; return; }
     const frameStart = performance.now();
     const frameInterval = previousTime ? Math.max(0, time - previousTime) : 0;
-    lastPaintTime = time;
-    const dt = previousTime ? frameInterval / 1000 : 1 / 60;
+    const dt = motionRate * (previousTime ? Math.min(46, frameInterval) / 1000 : 1 / 60);
     previousTime = time;
-    const blend = reduced ? 1 : 1 - Math.exp(-7.4 * dt);
-    pulses = reduced ? [] : pulses.filter(pulse => time - pulse.time < 3200);
+    const blend = reduced ? 1 : 1 - Math.exp(-11 * dt);
+    pulses = reduced ? [] : pulses.filter(pulse => (time - pulse.time) * motionRate < 1350);
     let unsettled = pulses.length > 0;
     unsettled = advanceSceneMotion(dt) || unsettled;
-    unsettled = updatePool(time, blend) || unsettled;
-    for (const record of archives) {
-      applyArchive(record, time);
-    }
-    mount.dataset.visibleArchiveCount = String(columns * rows);
-    const cameraBlend = reduced ? 1 : 1 - Math.exp(-4.8 * dt);
+    unsettled = updatePool(time, blend, dt) || unsettled;
     const detail = THREE.MathUtils.clamp(inspection.value, 0, 1);
-    const distance = THREE.MathUtils.lerp(100, 72, detail);
+    const distance = THREE.MathUtils.lerp(surveyDistance, readingDistance, detail);
     const span = THREE.MathUtils.lerp(overviewSpan, inspectionSpan, detail);
     liveDirection.copy(direction).lerp(inspectionDirection, detail).normalize();
-    desiredFocus.copy(focusTarget);
-    const inspected = archives[inspectionIndex];
-    if (inspected && detail > 0) {
-      const closeFocus = inspected.group.position.clone();
-      const closeRight = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), inspectionDirection).normalize();
-      const closeUp = new THREE.Vector3().crossVectors(inspectionDirection, closeRight).normalize();
-      // Desktop leaves the right side for the record panel. Portrait places
-      // the glass above the panel, without shrinking it to a small thumbnail.
-      closeFocus.addScaledVector(closeRight, (mobileView ? 0 : 0.18) * inspectionSpan * camera.aspect);
-      closeFocus.addScaledVector(closeUp, mobileView ? -0.225 * inspectionSpan : 0);
-      desiredFocus.lerp(closeFocus, detail);
+    // Compose the real 3D sleeve along a single arc in the viewfinder. Keep
+    // perspective, but cancel the apparent side kick as its depth changes.
+    cameraTarget.copy(focusTarget);
+    if (travel.value > 0) {
+      const file = extractedPose.position;
+      const rise = extraction.value;
+      const offset = (inspectionCell.anchorScroll ?? shoulder.value) - shoulder.value;
+      restOffset.copy(file).sub(focusTarget);
+      restOffset.y -= liftHeight * rise;
+      restOffset.z -= rise * offset * rowPitch + smooth((rise - .82) / .18) * .36;
+      const initialDepth = restOffset.dot(direction);
+      const initialFrame = overviewSpan * (1 - initialDepth / surveyDistance);
+      const depth = initialDepth * (1 - detail);
+      const frameSpan = span * (1 - depth / distance);
+      const x = THREE.MathUtils.lerp(restOffset.dot(cameraRight) / initialFrame, mobileView ? 0 : -.18 * camera.aspect, detail);
+      const lift = (mobileView ? .028 : .112) * rise * (1 - detail);
+      const y = THREE.MathUtils.lerp(restOffset.dot(cameraUp) / initialFrame, -inspectionOffsetY, detail) + lift;
+      planeRight.set(liveDirection.z, 0, -liveDirection.x).normalize();
+      planeUp.crossVectors(liveDirection, planeRight);
+      cameraTarget.copy(file).addScaledVector(planeRight, -x * frameSpan)
+        .addScaledVector(planeUp, -y * frameSpan).addScaledVector(liveDirection, -depth);
     }
-    unsettled = springFocus(desiredFocus, dt) || unsettled;
-    pointerCurrent.lerp(pointerTarget, cameraBlend);
-    if (pointerCurrent.distanceToSquared(pointerTarget) < 0.000002) pointerCurrent.copy(pointerTarget);
-    unsettled ||= pointerCurrent.distanceToSquared(pointerTarget) > 0;
-    cameraPosition.copy(focus).addScaledVector(liveDirection, distance);
+    unsettled = spring(lightX, pointerTarget.x, 21, dt) || unsettled;
+    unsettled = spring(lightY, pointerTarget.y, 21, dt) || unsettled;
+    const following = !reduced && hoverCellKey && viewPhase === 'overview';
+    unsettled = spring(poolLight, following ? 1 : 0, following ? 16 : 11, dt) || unsettled;
+    reflectionSpot.set(lightX.value / .78, lightY.value / .68, poolLight.value * (1 - detail));
+    pointerCurrent.set(lightX.value, lightY.value);
+    cameraPosition.copy(cameraTarget).addScaledVector(liveDirection, distance);
     camera.position.copy(cameraPosition);
-    camera.position.x += pointerCurrent.x * 0.22 * (1 - detail);
-    camera.position.y += pointerCurrent.y * 0.15 * (1 - detail);
-    camera.lookAt(focus);
+    camera.position.x += pointerCurrent.x * .50 * detail;
+    camera.position.y += pointerCurrent.y * .34 * detail;
+    camera.lookAt(cameraTarget);
     camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(span / (2 * distance)));
     camera.updateProjectionMatrix();
-    scene.fog.near = THREE.MathUtils.lerp(125, distance + 1.8, detail);
-    scene.fog.far = THREE.MathUtils.lerp(170, distance + 11, detail);
-    const detailText = detail.toFixed(3);
+    scene.fog.near = distance + 1.65;
+    scene.fog.far = distance + 8.5;
+    const detailText = detail.toFixed(4);
+    const pathTime = travel.value.toFixed(4);
+    if (stage.dataset.archiveTravel !== pathTime) {
+      stage.dataset.archiveTravel = pathTime;
+      stage.style.setProperty('--archive-travel', pathTime);
+      if (masthead) {
+        const value = travel.value < .22 ? pathTime : '1';
+        if (masthead.style.getPropertyValue('--archive-travel') !== value) masthead.style.setProperty('--archive-travel', value);
+      }
+    }
     if (stage.dataset.archiveDetail !== detailText) {
       stage.dataset.archiveDetail = detailText;
       stage.style.setProperty('--archive-detail', detailText);
     }
+    submitVisible();
     const renderStart = performance.now();
+    renderer.clear();
+    // Omit the area fully covered by the caption backdrop, after clearing
+    // the complete buffer. The scissor opens as the camera moves in.
+    if (detail < .02) {
+      const bottom = mobileView ? Math.floor(renderHeight * .17) : 0;
+      const right = mobileView ? renderWidth : Math.ceil(renderWidth * .85);
+      renderer.setScissor(0, bottom, right, renderHeight - bottom);
+      renderer.setScissorTest(true);
+    }
     renderer.render(scene, camera);
+    if (!measuredFrames) canvas.style.opacity = '1';
+    if (detail < .02) renderer.setScissorTest(false);
     const renderMs = performance.now() - renderStart;
     renderAverage = measuredFrames ? renderAverage * 0.88 + renderMs * 0.12 : renderMs;
     measuredFrames += 1;
@@ -1188,8 +1160,7 @@ float welkinCoverageThreshold(vec2 localXY) {
     mount.dataset.frameCpuMs = (performance.now() - frameStart).toFixed(2);
     mount.dataset.drawCalls = String(renderer.info.render.calls);
     mount.dataset.renderFrames = String(measuredFrames);
-    mount.dataset.quality = `${qualityLocked ? 'locked' : appliedQuality.name}-${inspection.value > 0.035 ? 'detail' : 'shell'}@${appliedQuality.dpr.toFixed(2)}/${appliedQuality.transmission.toFixed(2)}`;
-    mount.dataset.detailedArchiveCount = String(archives.filter(record => record.detailGroup.visible).length);
+    mount.dataset.detailedArchiveCount = extractedPose.visible ? '1' : '0';
     finishViewTransition();
     recordRafInterval(time, frameInterval, unsettled);
     if (unsettled) invalidate();
@@ -1200,14 +1171,16 @@ float welkinCoverageThreshold(vec2 localXY) {
         stage.dataset.archiveSettling = 'false';
       }
       previousTime = 0;
+      if (viewPhase === 'overview' && !archives[selected].printReady && stage.dataset.glassCover !== 'loading') scheduleWarmup();
       restoreCrispAfterRest();
     }
+    mount.dataset.quality = `${qualityLocked ? 'locked' : appliedQuality.name}-${inspection.value > 0.035 ? 'detail' : 'shell'}@${appliedQuality.dpr.toFixed(2)}`;
   }
 
   function resize() {
     const bounds = mount.getBoundingClientRect();
     if (!bounds.width || !bounds.height) return;
-    const mobile = matchMedia('(max-width: 700px)').matches;
+    const mobile = stackedLayout();
     mobileView = mobile;
     renderWidth = Math.round(bounds.width);
     renderHeight = Math.round(bounds.height);
@@ -1216,18 +1189,31 @@ float welkinCoverageThreshold(vec2 localXY) {
     if (nextColumns !== columns) pulses = [];
     columns = nextColumns;
     setCameraAngle(mobile);
-    archives.forEach(record => applyArchive(record));
     mount.dataset.archiveColumns = String(columns);
     mount.dataset.archiveRows = String(rows);
     // This is a viewport into an archive field, not a product grid fitted into a
     // box. Background layers deliberately continue beyond the screen edges.
     layoutFocus.set(0, mobile ? 1.57 : 1.42, 0);
     updateFocusTarget();
-    if (!hasFramed) { focus.copy(focusTarget); hasFramed = true; }
-    overviewSpan = mobile ? 5.65 : Math.min(4.6, 7.5 / aspect);
+    overviewSpan = mobile ? Math.max(5.65, 2.38 / aspect) : Math.max(3.8, Math.min(4.65, 7.5 / aspect));
+    if (!mobile) {
+      layoutFocus.addScaledVector(cameraRight, 0.16 * overviewSpan * aspect);
+      layoutFocus.addScaledVector(cameraUp, 0.16 * overviewSpan);
+      updateFocusTarget();
+    }
     // Reserve the actual text column on desktop; fitting the glass to 80% of
     // the entire viewport clipped its left edge behind a narrow desktop panel.
-    inspectionSpan = Math.max(1.91 / (mobile ? 0.8 : 0.76), 2.5 / (aspect * (mobile ? 0.8 : 0.54)));
+    if (mobile) {
+      // Fit between the back control and the actual sheet, including safe areas.
+      const top = bounds.height <= 670 ? 52 : 64;
+      const bottom = document.getElementById('feature-media').offsetTop;
+      const room = Math.max(1, bottom - top - 20);
+      inspectionOffsetY = (top + bottom) / (2 * bounds.height) - 0.5;
+      inspectionSpan = Math.max(1.91 * bounds.height / room, 2.5 / (aspect * 0.80));
+    } else {
+      inspectionOffsetY = 0;
+      inspectionSpan = Math.max(1.91 / 0.76, 2.5 / (aspect * 0.54));
+    }
     if (!appliedQuality) applyQuality(qualityProfile(false));
     else if (!qualityLocked) applyQuality(qualityProfile(appliedQuality.name === 'crisp'));
     else {
@@ -1239,7 +1225,7 @@ float welkinCoverageThreshold(vec2 localXY) {
     renderer.setSize(renderWidth, renderHeight, false);
     publishDrawingBuffer();
     camera.aspect = aspect;
-    camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(overviewSpan / 200));
+    camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(overviewSpan / (2 * surveyDistance)));
     camera.updateProjectionMatrix();
     invalidate();
   }
@@ -1260,8 +1246,9 @@ float welkinCoverageThreshold(vec2 localXY) {
     pendingCell = null;
     selected = index;
     requestCover(index);
+    scheduleWarmup();
     clearTitleHover();
-    lastInteraction = performance.now();
+    if (!qualityLocked && !reduced) applyQuality(qualityProfile(false));
     if (!pendingInspectionCell && viewPhase !== 'overview' && index !== inspectionIndex) {
       lockTransitionQuality();
       pendingOpenIndex = index;
@@ -1269,15 +1256,10 @@ float welkinCoverageThreshold(vec2 localXY) {
       setViewPhase('closing');
     }
     updateFocusTarget();
-    clearDwell();
-    hovered = -1;
-    hoverLockedUntil = performance.now() + 520;
-    if (reduced) focus.copy(focusTarget);
-    else {
+    if (!reduced) {
       if (!pendingInspectionCell) pulses.push({ row: selectedCell.row, column: 0, time: performance.now() });
       pulses = pulses.slice(-6);
     }
-    archives.forEach((record, i) => { record.target = i === selected ? 1 : 0; });
     invalidate();
   }
 
@@ -1285,6 +1267,7 @@ float welkinCoverageThreshold(vec2 localXY) {
     if (viewPhase === state) return;
     viewPhase = state;
     stage.dataset.archiveView = state;
+    stage.toggleAttribute('data-returning-selection', state === 'closing' && selected !== articleAt(selectedCell));
     if (state !== 'overview') wheelInput?.reset();
     touchGestures?.refresh();
     if (state === 'open' || state === 'overview') {
@@ -1297,8 +1280,12 @@ float welkinCoverageThreshold(vec2 localXY) {
   function beginOpen(index) {
     if (!Number.isInteger(index) || index < 0 || index >= archives.length) return;
     clearTitleHover();
-    const continuingInspection = viewPhase !== 'overview' && inspectionIndex === index;
-    if (viewPhase !== 'overview' && inspectionIndex !== index) {
+    const continuingInspection = (viewPhase !== 'overview' || travel.value > 0) && inspectionIndex === index;
+    const nextCell = pendingInspectionCell || selectedCell;
+    // A late re-open can reverse the same file immediately. A different
+    // file waits for the remaining few pixels so the lift never teleports.
+    if ((viewPhase !== 'overview' || travel.value > 0) &&
+        (inspectionIndex !== index || (viewPhase === 'overview' && cellKey(nextCell) !== cellKey(inspectionCell)))) {
       lockTransitionQuality();
       pendingOpenIndex = index;
       viewIntent = false;
@@ -1307,26 +1294,25 @@ float welkinCoverageThreshold(vec2 localXY) {
       return;
     }
     if (index !== selected) { buttons[index].click(); updateSelection(); }
+    extractedPose.visible = false;
     inspectionIndex = index;
     inspectionCell = pendingInspectionCell ? { ...pendingInspectionCell, anchorScroll: shoulder.value } : continuingInspection ? inspectionCell : { ...selectedCell, anchorScroll: shoulder.value };
     pendingInspectionCell = null;
     pendingOpenIndex = null;
     lockTransitionQuality();
     if (!continuingInspection && (!prewarmComplete || !archives[index].printReady)) { readiness.value = 0; readiness.velocity = 0; }
+    dragOffset = 0;
     viewIntent = true;
-    lastInteraction = performance.now();
-    hoverIndex = -1;
     hoverCellKey = '';
     pointerTarget.set(0, 0);
-    clearDwell();
     setViewPhase('opening');
     requestCover(index, true);
     scheduleWarmup(true);
     if (reduced) {
+      travel.value = 1;
+      travel.velocity = 0;
       extraction.value = 1;
-      extraction.velocity = 0;
       inspection.value = 1;
-      inspection.velocity = 0;
     }
     invalidate();
   }
@@ -1334,6 +1320,7 @@ float welkinCoverageThreshold(vec2 localXY) {
   function openEvent(event) {
     const index = event.detail?.index === undefined ? selected : Number(event.detail.index);
     beginOpen(index);
+    if (event.detail && pendingOpenIndex === index) event.detail.queued = true;
   }
 
   function closeEvent() {
@@ -1341,13 +1328,13 @@ float welkinCoverageThreshold(vec2 localXY) {
     pendingOpenIndex = null;
     pendingInspectionCell = null;
     viewIntent = false;
-    lastInteraction = performance.now();
+    pointerTarget.set(0, 0);
     if (viewPhase !== 'overview') { lockTransitionQuality(); setViewPhase('closing'); }
     if (reduced) {
+      travel.value = 0;
+      travel.velocity = 0;
       extraction.value = 0;
-      extraction.velocity = 0;
       inspection.value = 0;
-      inspection.velocity = 0;
     }
     invalidate();
   }
@@ -1357,17 +1344,17 @@ float welkinCoverageThreshold(vec2 localXY) {
     const record = archives[inspectionIndex];
     if (!record) return Infinity;
     returnProbeCamera.aspect = camera.aspect;
-    returnProbeCamera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(overviewSpan / 200));
-    returnProbeCamera.position.copy(focusTarget).addScaledVector(direction, 100);
+    returnProbeCamera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(overviewSpan / (2 * surveyDistance)));
+    returnProbeCamera.position.copy(focusTarget).addScaledVector(direction, surveyDistance);
     returnProbeCamera.lookAt(focusTarget);
     returnProbeCamera.updateProjectionMatrix();
     returnProbeCamera.updateMatrixWorld();
     camera.updateMatrixWorld();
-    const lift = extraction.value * 1.62;
-    const depth = extraction.value * (0.23 + ((inspectionCell.anchorScroll ?? shoulder.value) - shoulder.value) * rowPitch);
-    let maximum = Math.abs(inspection.value) * 6.2 * renderHeight / overviewSpan;
+    const lift = extraction.value * liftHeight;
+    const depth = smooth((extraction.value - .82) / .18) * .36 + extraction.value * ((inspectionCell.anchorScroll ?? shoulder.value) - shoulder.value) * rowPitch;
+    let maximum = Math.abs(inspection.value) * 2.5 * renderHeight / overviewSpan;
     for (const [x, y] of [[-1, -1], [-1, 1], [1, -1], [1, 1], [0, 0]]) {
-      currentReturnProbe.copy(record.group.position).add(new THREE.Vector3(x * width / 2, y * height / 2, 0.16));
+      currentReturnProbe.copy(extractedPose.position).add(new THREE.Vector3(x * width / 2, y * height / 2, 0.16));
       settledReturnProbe.copy(currentReturnProbe);
       settledReturnProbe.y -= lift;
       settledReturnProbe.z -= depth;
@@ -1379,13 +1366,28 @@ float welkinCoverageThreshold(vec2 localXY) {
   }
 
   function finishViewTransition() {
-    if (viewIntent && extraction.value === 1 && inspection.value === 1) setViewPhase('open');
-    else if (!viewIntent && viewPhase === 'closing') {
+    if (viewIntent && extraction.value >= .99 && inspection.value >= .968) {
+      setViewPhase('open');
+      const error = (1 - extraction.value) * liftHeight + (1 - inspection.value) * 2.5;
+      if (error * renderHeight / inspectionSpan < .65) {
+        travel.value = 1;
+        travel.velocity = 0;
+        extraction.value = inspection.value = 1;
+      }
+    } else if (!viewIntent && (viewPhase === 'closing' || (viewPhase === 'overview' && qualityLocked))) {
       const remainingPixels = returnPixelError();
       mount.dataset.returnPixelError = Number.isFinite(remainingPixels) ? remainingPixels.toFixed(3) : 'pending';
-      // Release input once the remaining pose is subpixel, but let the springs
-      // finish naturally. The quality lock stays until every motion settles.
-      if (remainingPixels > 0.85) return;
+      // The navigation fades back in as the sleeve enters its slot. Unlock
+      // wheel, keyboard and touch then, while the camera finishes its glide.
+      if (remainingPixels > .5) {
+        if (viewPhase === 'closing' && travel.value < .115 && travel.velocity <= 0 &&
+            pendingOpenIndex === null && selected === articleAt(selectedCell)) setViewPhase('overview');
+        return;
+      }
+      travel.value = 0;
+      travel.velocity = 0;
+      extraction.value = inspection.value = 0;
+      if (viewPhase === 'overview') return;
       let restoredIndex = null;
       if (pendingOpenIndex === null) {
         const centralIndex = articleAt(selectedCell);
@@ -1395,7 +1397,6 @@ float welkinCoverageThreshold(vec2 localXY) {
           // fresh wave, replace selectedCell, or move the standing shoulder.
           selected = centralIndex;
           requestCover(centralIndex);
-          archives.forEach((record, index) => { record.target = index === centralIndex ? 1 : 0; });
           restoredIndex = centralIndex;
         }
       }
@@ -1422,11 +1423,8 @@ float welkinCoverageThreshold(vec2 localXY) {
     if (externallyPaused) {
       wheelInput?.reset();
       if (frame) cancelAnimationFrame(frame);
-      if (idleTimer) clearTimeout(idleTimer);
       frame = 0;
-      idleTimer = 0;
       previousTime = 0;
-      clearDwell();
       clearHold();
       clearTitleHover();
       cancelQualityRestore();
@@ -1438,17 +1436,14 @@ float welkinCoverageThreshold(vec2 localXY) {
     const bounds = canvas.getBoundingClientRect();
     if (!bounds.width || !bounds.height) return null;
     pointer.set(((event.clientX - bounds.left) / bounds.width) * 2 - 1, -((event.clientY - bounds.top) / bounds.height) * 2 + 1);
+    // Ignore the part of the field faded out beneath the caption.
+    if (viewPhase === 'overview' && (mobileView ? pointer.y < -0.31 : pointer.x > 0.24)) return null;
     raycaster.setFromCamera(pointer, camera);
     const hit = raycaster.intersectObject(hitBatch, false)[0];
     return hit && hit.instanceId !== undefined ? poolCells[hit.instanceId] : null;
   }
 
-  function choose(index) {
-    if (index >= 0 && index < buttons.length && index !== selected) buttons[index].click();
-  }
-
   function step(direction) {
-    clearDwell();
     pendingCell = { column: 0, row: selectedCell.row + direction };
     const index = articleAt(pendingCell);
     if (index !== selected) buttons[index].click();
@@ -1457,7 +1452,7 @@ float welkinCoverageThreshold(vec2 localXY) {
 
   function openCell(cell) {
     if (!cell || cell.detailed) return;
-    pendingInspectionCell = { column: cell.column, row: cell.row, worldPosition: cell.worldPosition };
+    pendingInspectionCell = { column: cell.column, row: cell.row };
     beginOpen(cell.postIndex);
   }
 
@@ -1476,16 +1471,9 @@ float welkinCoverageThreshold(vec2 localXY) {
     cancelQualityRestore();
     clearTitleHover();
     hoverCellKey = '';
-    hoverLockedUntil = performance.now() + 520;
-    clearDwell();
   }
 
   function interruptWheelInput() { wheelInput?.reset(); }
-
-  function clearDwell() {
-    if (dwellTimer) clearTimeout(dwellTimer);
-    dwellTimer = 0;
-  }
 
   function clearHold() {
     if (holdTimer) clearTimeout(holdTimer);
@@ -1528,48 +1516,104 @@ float welkinCoverageThreshold(vec2 localXY) {
     }, 350);
   }
 
+  // A short horizontal mouse pull and the touch preview share one spring.
+  // Only a completed step changes the selected article.
+  function previewPull(fraction) {
+    if (fraction && (reduced || !canNavigateArchives())) return;
+    const offset = .53 * THREE.MathUtils.clamp(fraction, -1, 1);
+    if (dragOffset === offset) return;
+    dragOffset = offset;
+    invalidate();
+  }
+
   function pointerMove(event) {
     if (touchGestures?.ignoresPointer(event)) return;
     if (pointerStart) {
-      if (Math.hypot(event.clientX - pointerStart.x, event.clientY - pointerStart.y) > 8) { pointerStart.moved = true; clearHold(); clearTitleHover(); }
+      if (event.pointerId !== pointerStart.id || pointerStart.cancelled || pointerStart.held) return;
+      const dx = event.clientX - pointerStart.x, dy = event.clientY - pointerStart.y;
+      if (Math.hypot(dx, dy) > 8) {
+        pointerStart.moved = true;
+        clearHold();
+        clearTitleHover();
+      }
+      if (pointerStart.moved && pointerStart.phase === 'overview') {
+        previewPull(Math.abs(dx) >= Math.abs(dy) * 1.3 ? dx / 36 : 0);
+      }
       return;
     }
-    if (!pointerQuery.matches || event.pointerType === 'touch' || viewPhase !== 'overview') return;
+    if (!pointerQuery.matches || event.pointerType === 'touch') return;
+    if (viewPhase === 'closing') {
+      canvas.style.cursor = hitCell(event)?.key === cellKey(inspectionCell) ? 'pointer' : 'default';
+      return;
+    }
+    if (viewPhase === 'open') {
+      const cell = hitCell(event);
+      canvas.style.cursor = cell?.key === cellKey(inspectionCell) ? 'pointer' : 'zoom-out';
+      if (reduced) return;
+      const rect = canvas.getBoundingClientRect();
+      pointerTarget.set(THREE.MathUtils.clamp((event.clientX - rect.left) / rect.width * (mobileView ? 2 : 3) - 1, -1, 1),
+        THREE.MathUtils.clamp(1 - (event.clientY - rect.top) / rect.height * 2, -1, 1));
+      invalidate();
+      return;
+    }
+    if (viewPhase !== 'overview') return;
     const cell = hitCell(event);
     canvas.style.cursor = cell ? 'pointer' : 'default';
     // Hover only gives this one object a small highlight. It never changes the
     // selected article, the standing wave centre, or the camera target.
     const key = cell?.key || '';
-    if (hoverCellKey !== key) { hoverCellKey = key; prepareTitleHover(cell); invalidate(); }
+    // Flow across the entire surface, including travel inside a wide file.
+    if (!reduced) {
+      pointerTarget.set(pointer.x * .78, pointer.y * .68);
+      invalidate();
+    }
+    if (hoverCellKey !== key) {
+      hoverCellKey = key;
+      prepareTitleHover(cell);
+      invalidate();
+    }
     else if (cell && cell.column !== 0 && !titlePendingKey && !titleVisibleKey) prepareTitleHover(cell);
   }
 
   function pointerLeave(event) {
     if (touchGestures?.ignoresPointer(event)) return;
     clearTitleHover();
-    clearDwell();
-    hovered = -1;
-    hoverIndex = -1;
     hoverCellKey = '';
     canvas.style.cursor = 'default';
     pointerTarget.set(0, 0);
     invalidate();
   }
 
+  function inspectClick(cell, phase) {
+    if (!cell || cell.key !== cellKey(inspectionCell)) closeEvent();
+    else if (phase === 'open' && viewPhase === 'open') document.getElementById('detail-original')?.click();
+  }
+
+  function resumeInspection(cell) {
+    // The pane can travel considerably between press and release. Use the
+    // original hit, and never select a different pane that slid underneath.
+    if (cell?.key !== cellKey(inspectionCell) || pendingOpenIndex !== null || selected !== inspectionIndex) return;
+    if (viewPhase === 'closing' || (viewPhase === 'overview' && cell.key === cellKey(selectedCell))) {
+      beginOpen(inspectionIndex);
+    }
+  }
+
   function click(event) {
-    clearDwell();
     const origin = lastPointerClick;
     lastPointerClick = null;
     if (suppressNextClick) {
       suppressNextClick = false;
       return;
     }
+    if (origin?.phase === 'closing') {
+      if (!origin.moved) resumeInspection(origin.cell);
+      return;
+    }
     if (viewPhase === 'open' || viewPhase === 'opening') {
       // The pointer that opened an archive belongs to overview and must not
       // immediately close it as the same click bubbles through the page.
       if (!origin || origin.phase === 'overview' || origin.moved) return;
-      const cell = hitCell(event);
-      if (!cell || cell.key !== cellKey(inspectionCell)) closeEvent();
+      inspectClick(hitCell(event), origin.phase);
       return;
     }
     if (viewPhase !== 'overview' || (origin && origin.phase !== 'overview')) return;
@@ -1578,7 +1622,7 @@ float welkinCoverageThreshold(vec2 localXY) {
 
   function pointerDown(event) {
     if (touchGestures?.ignoresPointer(event)) return;
-    if (viewPhase !== 'overview' && viewPhase !== 'opening' && viewPhase !== 'open') return;
+    if (touchMode() === 'inactive') return;
     cancelQualityRestore();
     wheelInput?.reset();
     if (event.pointerType === 'mouse' && event.button !== 0) return;
@@ -1592,8 +1636,6 @@ float welkinCoverageThreshold(vec2 localXY) {
     suppressNextClick = false;
     lastPointerClick = null;
     clearTitleHover();
-    clearDwell();
-    hoverLockedUntil = performance.now() + 520;
     pointerStart = { id: event.pointerId, type: event.pointerType, phase: viewPhase, x: event.clientX, y: event.clientY, time: performance.now(), moved: false, cancelled: false, held: false, cell: hitCell(event) };
     canvas.setPointerCapture(event.pointerId);
     if (event.pointerType === 'touch' && pointerStart.phase === 'overview' && pointerStart.cell) {
@@ -1619,10 +1661,11 @@ float welkinCoverageThreshold(vec2 localXY) {
       const swipe = pointerStart.phase === 'overview' && viewPhase === 'overview' && !pointerStart.cancelled && !pointerStart.held && Math.abs(dx) >= 36 && Math.abs(dx) >= Math.abs(dy) * 1.3 && elapsed <= 1400;
       const detailHold = pointerStart.phase !== 'overview' && elapsed > 650;
       suppressNextClick = pointerStart.cancelled || pointerStart.held || pointerStart.moved || detailHold || Math.hypot(dx, dy) > 8;
-      lastPointerClick = { phase: pointerStart.phase, moved: suppressNextClick };
+      lastPointerClick = { phase: pointerStart.phase, moved: suppressNextClick, cell: pointerStart.cell };
       if (pointerStart.held) { hoverCellKey = ''; invalidate(); }
       pointerStart = null;
-      if (swipe) step(fingerDirection(dx));
+      previewPull(0);
+      if (swipe && canNavigateArchives()) step(fingerDirection(dx));
     }
     if (viewPhase === 'overview' || viewPhase === 'open') restoreCrispAfterRest();
   }
@@ -1634,41 +1677,38 @@ float welkinCoverageThreshold(vec2 localXY) {
     pointerStart = null;
     lastPointerClick = null;
     suppressNextClick = true;
+    previewPull(0);
     pointerLeave();
   }
 
   function visibilityChange() {
     if (document.hidden) {
       wheelInput?.reset();
-      clearDwell();
       clearHold();
       clearTitleHover();
       cancelQualityRestore();
       cancelWarmup();
       if (frame) cancelAnimationFrame(frame);
-      if (idleTimer) clearTimeout(idleTimer);
       frame = 0;
-      idleTimer = 0;
       previousTime = 0;
     } else { scheduleWarmup(); invalidate(); }
   }
 
   function motionPreference() {
+    dragOffset = 0;
     reduced = reducedQuery.matches;
     if (reduced) {
       pointerTarget.set(0, 0);
       pointerCurrent.set(0, 0);
-      focus.copy(focusTarget);
       pulses = [];
       shoulder.value = selectedCell.row;
       shoulder.velocity = 0;
       laneFocus.value = 0;
       laneFocus.velocity = 0;
+      travel.value = viewIntent ? 1 : 0;
+      travel.velocity = 0;
       extraction.value = viewIntent ? 1 : 0;
-      extraction.velocity = 0;
       inspection.value = viewIntent ? 1 : 0;
-      inspection.velocity = 0;
-      archives.forEach(record => { record.active = record.target; });
     }
     invalidate();
   }
@@ -1693,7 +1733,6 @@ float welkinCoverageThreshold(vec2 localXY) {
       cancelQualityRestore();
       clearHold();
       clearTitleHover();
-      clearDwell();
       lastPointerClick = null;
       suppressNextClick = false;
       const cell = gesture.kind === 'feature-link'
@@ -1702,7 +1741,9 @@ float welkinCoverageThreshold(vec2 localXY) {
       if (gesture.pan && cell) prepareTitleHover(cell);
       return { cell };
     },
+    onDrag: previewPull,
     onStep(direction) {
+      dragOffset = 0;
       cancelQualityRestore();
       clearTitleHover();
       hoverCellKey = '';
@@ -1725,12 +1766,14 @@ float welkinCoverageThreshold(vec2 localXY) {
         return;
       }
       const cell = gesture.payload?.cell;
-      if (gesture.mode === 'overview' && viewPhase === 'overview') openCell(cell);
+      if (gesture.mode === 'closing') resumeInspection(cell);
+      else if (gesture.mode === 'overview' && viewPhase === 'overview') openCell(cell);
       else if ((gesture.mode === 'open' || gesture.mode === 'opening') && (viewPhase === 'open' || viewPhase === 'opening')) {
-        if (!cell || cell.key !== cellKey(inspectionCell)) closeEvent();
+        inspectClick(cell, gesture.mode);
       }
     },
     onRelease() {
+      previewPull(0);
       if (viewPhase === 'overview' || viewPhase === 'open') restoreCrispAfterRest();
     },
   });
@@ -1747,15 +1790,12 @@ float welkinCoverageThreshold(vec2 localXY) {
     if (inView) invalidate();
     else {
       wheelInput?.reset();
-      clearDwell();
       clearHold();
       clearTitleHover();
       cancelQualityRestore();
       cancelWarmup();
       if (frame) cancelAnimationFrame(frame);
-      if (idleTimer) clearTimeout(idleTimer);
       frame = 0;
-      idleTimer = 0;
       previousTime = 0;
     }
   }, { rootMargin: '60px 0px' });
@@ -1788,10 +1828,9 @@ float welkinCoverageThreshold(vec2 localXY) {
     cancelWarmup();
     cancelCovers();
     if (frame) cancelAnimationFrame(frame);
-    if (idleTimer) clearTimeout(idleTimer);
     frame = 0;
-    idleTimer = 0;
     mount.dataset.webgl = 'unavailable';
+    mount.dataset.detailedArchiveCount = '0';
     mount.hidden = true;
     touchGestures?.refresh();
     viewIntent = false;
@@ -1804,6 +1843,9 @@ float welkinCoverageThreshold(vec2 localXY) {
     stage.dataset.archiveSettling = 'false';
     stage.dataset.archiveDetail = '0';
     stage.dataset.glassCover = 'fallback';
+    stage.dataset.archiveTravel = '0';
+    stage.style.setProperty('--archive-travel', '0');
+    masthead?.style.removeProperty('--archive-travel');
     stage.style.setProperty('--archive-detail', '0');
     window.dispatchEvent(new CustomEvent('welkin-view-change', { detail: { state: 'overview', index: selected } }));
   }
@@ -1814,14 +1856,12 @@ float welkinCoverageThreshold(vec2 localXY) {
     wheelInput?.destroy();
     touchGestures?.destroy();
     touchGestures = null;
-    clearDwell();
     clearHold();
     clearTitleHover();
     cancelQualityRestore();
     cancelWarmup();
     cancelCovers(true);
     if (frame) cancelAnimationFrame(frame);
-    if (idleTimer) clearTimeout(idleTimer);
     resizeObserver.disconnect();
     selectionObserver.disconnect();
     intersectionObserver.disconnect();
@@ -1846,7 +1886,6 @@ float welkinCoverageThreshold(vec2 localXY) {
     const releaseGpu = () => {
       for (const resource of resources) resource.dispose();
       for (const texture of textures) texture.dispose();
-      environmentTarget.dispose();
       renderer.dispose();
     };
     // compileAsync polls its program objects; keep them valid until that job
@@ -1860,10 +1899,26 @@ float welkinCoverageThreshold(vec2 localXY) {
 
   resize();
   mount.dataset.prewarm = 'pending';
-  scheduleWarmup();
-  requestCover(selected);
+  scheduleWarmup(true);
+  requestCover(selected, Boolean(document.getElementById('cover-a')?.complete));
 }
 
-window.addEventListener('welkin-ready', initializeGlassScene);
-if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initializeGlassScene, { once: true });
-else initializeGlassScene();
+// Let the semantic title and links paint first. A navigation made before
+// WebGL is ready follows the normal article URL.
+function scheduleScene() {
+  const mount = document.getElementById('glass-scene');
+  if (!mount || mount.dataset.webgl || !document.querySelector('#post-selector button')) return;
+  mount.dataset.webgl = 'pending';
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    try { initializeGlassScene(); }
+    catch (error) {
+      mount.dataset.webgl = 'unavailable';
+      mount.hidden = true;
+      document.getElementById('feature-stage')?.dispatchEvent(new Event('welkin-flat-cover'));
+      console.error(error);
+    }
+  }));
+}
+window.addEventListener('welkin-ready', scheduleScene);
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scheduleScene, { once: true });
+else scheduleScene();

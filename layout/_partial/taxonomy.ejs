@@ -8,10 +8,9 @@
   const articleCount = new Set(groups.flatMap(group => group.posts.map(post => post.path))).size;
 %>
 <div class="paper-stage paper-stage--listing<%= categoriesPage ? ' paper-stage--library' : '' %>">
-  <div class="paper-glass" aria-hidden="true"><span class="glass-rim"></span></div>
+  <div class="paper-glass" aria-hidden="true"></div>
   <section class="paper-sheet collection-sheet taxonomy-sheet<%= categoriesPage ? ' library-sheet' : '' %>" aria-labelledby="listing-title">
     <header class="reading-header collection-header">
-      <a class="back-link" href="<%= url_for('/') %>">← 返回档案</a>
       <div class="collection-heading"><h1 id="listing-title"><%= categoriesPage ? '分类档案' : kind %></h1><p class="listing-summary"><%= groups.length %> 个<%= kind %><span aria-hidden="true"> · </span><%= articleCount %> 篇记录</p></div>
     </header>
     <%- partial('_partial/index-nav', { activeIndex: categoriesPage ? 'categories' : 'tags' }) %>
@@ -20,14 +19,13 @@
       <% groups.forEach((group, groupIndex) => { %>
       <section class="archive-cabinet" aria-labelledby="cabinet-<%= groupIndex %>">
         <header class="cabinet-header"><a href="<%= url_for(group.item.path) %>"><h2 id="cabinet-<%= groupIndex %>"><%= group.item.name %></h2><span class="cabinet-count"><%= group.posts.length %> 篇</span><span class="cabinet-arrow" aria-hidden="true">↗</span></a></header>
-        <div class="cabinet-shelf" role="region" aria-label="<%= group.item.name %>，全部 <%= group.posts.length %> 篇文章" tabindex="0">
+        <div class="cabinet-shelf">
           <ol class="cabinet-records">
             <% group.posts.forEach(post => { %>
-            <li><a class="cabinet-record" href="<%= url_for(post.path) %>"><span class="cabinet-file" aria-hidden="true"><span class="cabinet-paper"></span></span><span class="cabinet-record-copy"><span class="cabinet-record-title"><%= post.title %></span><time datetime="<%= post.date.toISOString() %>"><%= post.date.format('YYYY.MM.DD') %></time></span><span class="cabinet-record-arrow" aria-hidden="true">↗</span></a></li>
+            <li><a class="cabinet-record" href="<%= url_for(post.path) %>"><span class="cabinet-record-copy"><span class="cabinet-record-title"><%= post.title %></span><time datetime="<%= post.date.toISOString() %>"><%= post.date.format('YYYY.MM.DD') %></time></span></a></li>
             <% }) %>
           </ol>
         </div>
-        <div class="cabinet-base" aria-hidden="true"></div>
       </section>
       <% }) %>
     </div>
