@@ -88,3 +88,68 @@ let saved;
   } finally { w.close(); }
 }
 console.log('PASS archive navigation: keys, filters, input normalization, history and return to the shelf.');
+
+// Run the same synchronous bootstrap that precedes each page's markup.
+const appearance = await source('layout/_partial/appearance.ejs');
+const themeKey = 'welkin-reading-theme';
+for (const remembered of [null, 'dark', 'light', 'unknown', 'blocked']) {
+  const dom = new JSDOM('<meta name="theme-color"><body>' + appearance + '<select id="appearance-select">' +
+    '<option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select>' +
+    '<button id="reading-theme" hidden></button></body>', { url: 'https://example.test/', runScripts: 'outside-only' });
+  const w = dom.window;
+  const doc = w.document;
+  const select = doc.getElementById('appearance-select');
+  const button = doc.getElementById('reading-theme');
+  const media = new w.EventTarget();
+  media.matches = true;
+  w.matchMedia = query => query.includes('color-scheme') ? media : { matches: true };
+  if (remembered === 'blocked') {
+    Object.defineProperty(w, 'localStorage', { get() { throw new w.DOMException('Denied', 'SecurityError'); } });
+  } else if (remembered) w.localStorage.setItem(themeKey, remembered);
+  function scheme(dark) {
+    media.matches = dark;
+    media.dispatchEvent(new w.Event('change'));
+  }
+  function check(mode, dark) {
+    assert.equal(doc.documentElement.dataset.appearance, mode);
+    assert.equal(doc.documentElement.dataset.palette, dark ? 'dark' : 'light');
+    assert.equal(doc.body.classList.contains('reading-dark'), dark);
+    assert.equal(select.value, mode);
+    assert.equal(button.getAttribute('aria-pressed'), String(dark));
+    assert.equal(doc.querySelector('meta[name="theme-color"]').content, dark ? '#22241f' : '#efede7');
+  }
+  try {
+    w.eval(doc.querySelector('script').textContent);
+    assert.equal(doc.body.classList.contains('reading-dark'), remembered !== 'light', 'First paint must use the resolved theme');
+    doc.dispatchEvent(new w.Event('DOMContentLoaded'));
+    const initial = ['dark', 'light'].includes(remembered) ? remembered : 'system';
+    check(initial, initial !== 'light');
+    scheme(false);
+    check(initial, initial === 'dark');
+    select.value = 'system';
+    select.dispatchEvent(new w.Event('change'));
+    check('system', false);
+    scheme(true);
+    check('system', true);
+    button.click();
+    check('light', false);
+    scheme(false);
+    scheme(true);
+    check('light', false);
+    if (remembered !== 'blocked') {
+      assert.equal(w.localStorage.getItem(themeKey), 'light');
+      w.localStorage.setItem(themeKey, 'dark');
+      w.dispatchEvent(new w.StorageEvent('storage', { key: themeKey }));
+      check('dark', true);
+      w.localStorage.removeItem(themeKey);
+      w.dispatchEvent(new w.Event('pageshow'));
+      check('system', true);
+    }
+    select.value = 'system';
+    select.dispatchEvent(new w.Event('change'));
+    scheme(false);
+    check('system', false);
+    if (remembered !== 'blocked') assert.equal(w.localStorage.getItem(themeKey), null);
+  } finally { w.close(); }
+}
+console.log('PASS appearance: initial OS scheme, live updates, manual overrides, storage, history and restricted storage.');

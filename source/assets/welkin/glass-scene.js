@@ -122,7 +122,8 @@ function initializeGlassScene() {
   }
 
   const scene = new THREE.Scene();
-  const background = new THREE.Color('#efede7');
+  const night = { value: document.body.classList.contains('reading-dark') ? 1 : 0 };
+  const background = new THREE.Color(night.value ? '#22241f' : '#efede7');
   renderer.autoClear = false;
   scene.fog = new THREE.Fog(background, 24, 32);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -342,10 +343,11 @@ function initializeGlassScene() {
   }, atlasWidth, atlasHeight);
   const spineMaterial = registry(new THREE.MeshBasicMaterial({ map: spineAtlas, transparent: true, opacity: 0.78, depthTest: true, depthWrite: false, toneMapped: false, side: THREE.FrontSide, forceSinglePass: true }));
   spineMaterial.onBeforeCompile = shader => {
+    shader.uniforms.welkinNight = night;
     shader.vertexShader = shader.vertexShader.replace('#include <common>', '#include <common>\nattribute vec4 instanceAtlas;\nattribute float instanceTitleOpacity;\nvarying vec2 vArchiveUv;\nvarying float vTitleOpacity;');
     shader.vertexShader = shader.vertexShader.replace('#include <uv_vertex>', '#include <uv_vertex>\nvArchiveUv = uv * instanceAtlas.zw + instanceAtlas.xy;\nvTitleOpacity = instanceTitleOpacity;');
-    shader.fragmentShader = shader.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec2 vArchiveUv;\nvarying float vTitleOpacity;');
-    shader.fragmentShader = shader.fragmentShader.replace('#include <map_fragment>', THREE.ShaderChunk.map_fragment.replaceAll('vMapUv', 'vArchiveUv') + '\ndiffuseColor.a *= vTitleOpacity;\nif (diffuseColor.a < 0.003) discard;');
+    shader.fragmentShader = shader.fragmentShader.replace('#include <common>', '#include <common>\nuniform float welkinNight;\nvarying vec2 vArchiveUv;\nvarying float vTitleOpacity;');
+    shader.fragmentShader = shader.fragmentShader.replace('#include <map_fragment>', THREE.ShaderChunk.map_fragment.replaceAll('vMapUv', 'vArchiveUv') + '\ndiffuseColor.rgb = mix(diffuseColor.rgb, vec3(.85,.82,.69), welkinNight);\ndiffuseColor.a *= vTitleOpacity;\nif (diffuseColor.a < 0.003) discard;');
   };
   spineMaterial.customProgramCacheKey = () => 'welkin-spine-atlas-v1';
   const spineGeometry = registry(new THREE.PlaneGeometry(width - 0.35, 0.16));
@@ -376,6 +378,7 @@ function initializeGlassScene() {
       photoMap: { value: fallbackCoverTexture },
       paperPattern: { value: fallbackCoverTexture },
       photoMix: { value: 0 },
+      welkinNight: night,
     },
     vertexShader: glassVertex,
     fragmentShader: glassFragment,
@@ -1417,6 +1420,20 @@ function initializeGlassScene() {
     }
   }
 
+  function relight() {
+    night.value = document.body.classList.contains('reading-dark') ? 1 : 0;
+    background.set(night.value ? '#22241f' : '#efede7');
+    scene.fog.color.copy(background);
+    renderer.setClearColor(background, 1);
+    insertMaterial.color.set(night.value ? '#39443f' : '#ffffff');
+    restingTab.set(night.value ? '#d1af7e' : '#c1a475');
+    selectedTab.set(night.value ? '#dca45a' : '#b78b4c');
+    mount.dataset.palette = night.value ? 'dark' : 'light';
+    // Reuse geometry and maps, including the currently inspected article.
+    // Wake one frame even when the shelf was at rest.
+    if (measuredFrames) invalidate();
+  }
+
   function pauseEvent(event) {
     externallyPaused = event.detail?.paused !== false;
     touchGestures?.refresh();
@@ -1818,6 +1835,8 @@ function initializeGlassScene() {
   window.addEventListener('welkin-open', openEvent);
   window.addEventListener('welkin-close', closeEvent);
   window.addEventListener('welkin-pause', pauseEvent);
+  window.addEventListener('welkin-appearance', relight);
+  relight();
 
   function contextLost(event) {
     event.preventDefault();
@@ -1883,6 +1902,7 @@ function initializeGlassScene() {
     window.removeEventListener('welkin-open', openEvent);
     window.removeEventListener('welkin-close', closeEvent);
     window.removeEventListener('welkin-pause', pauseEvent);
+    window.removeEventListener('welkin-appearance', relight);
     const releaseGpu = () => {
       for (const resource of resources) resource.dispose();
       for (const texture of textures) texture.dispose();

@@ -27,28 +27,6 @@
     }
   }
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
-  const themeButton = document.getElementById('reading-theme');
-  // The layout applies the saved palette before the first visible content.
-  const initialDark = document.body.classList.contains('reading-dark');
-
-  function applyTheme(dark) {
-    document.body.classList.toggle('reading-dark', dark);
-    if (themeButton) {
-      themeButton.setAttribute('aria-pressed', String(dark));
-      themeButton.textContent = dark ? '浅色阅读' : '深色阅读';
-    }
-    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#22241f' : '#efede7');
-  }
-  applyTheme(initialDark);
-  if (themeButton) {
-    themeButton.hidden = false;
-    themeButton.addEventListener('click', () => {
-      const dark = !document.body.classList.contains('reading-dark');
-      document.body.classList.add('theme-changing');
-      applyTheme(dark);
-      try { localStorage.setItem('welkin-reading-theme', dark ? 'dark' : 'light'); } catch (_) { /* The current page still changes theme. */ }
-    });
-  }
 
   if (document.getElementById('reading-view')) {
     const progress = document.createElement('div');

@@ -69,6 +69,9 @@ function inspectHtml(html, route) {
     route,
     articleTitle: document.querySelector('#article-title')?.textContent.trim(),
     robots: document.querySelector('meta[name="robots"]')?.content,
+    earlyAppearance: document.body.firstElementChild?.matches('script') &&
+      document.body.firstElementChild.textContent.includes('prefers-color-scheme'),
+    appearance: [...document.querySelectorAll('#appearance-select option')].map(opt => opt.value),
     articleBody: Boolean(document.querySelector('#article-start')),
     paper: Boolean(document.querySelector('.paper-sheet')),
     counter: document.querySelector('#article-total')?.textContent.trim(),
@@ -158,6 +161,8 @@ export async function checkTheme({ output = path.join(projectRoot, 'public'), co
       assert(!page.resources.some(ref => /\/three(?:\.module|\.core)?\.js(?:[?#]|$)/.test(ref)), 'Three.js loaded by reading page: ' + page.route);
     }
     if (config.robots) assert.equal(page.robots, config.robots, 'Changed robots policy: ' + page.route);
+    assert(page.earlyAppearance, 'Appearance must resolve before visible content: ' + page.route);
+    assert.deepEqual(page.appearance, ['system', 'light', 'dark'], 'Missing appearance choice: ' + page.route);
   }
   const home = pages.get('index.html');
   assert(home, 'Missing homepage');

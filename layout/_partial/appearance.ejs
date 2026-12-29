@@ -1,0 +1,97 @@
+<script>
+// Resolve the palette before the header, glass or article is painted.
+(() => {
+  'use strict';
+  const key = 'welkin-reading-theme';
+  const root = document.documentElement;
+  const system = matchMedia('(prefers-color-scheme: dark)');
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+  const valid = value => value === 'dark' || value === 'light' ? value : 'system';
+  let choice = 'system';
+  let temporary = false;
+  let fade = null;
+  let select, quick;
+  const isDark = () => choice === 'system' ? system.matches : choice === 'dark';
+
+  function read() {
+    if (temporary) return;
+    try { choice = valid(localStorage.getItem(key)); } catch { /* Keep the in-page selection. */ }
+  }
+
+  function apply() {
+    const dark = isDark();
+    const resolved = dark ? 'dark' : 'light';
+    const changed = root.dataset.palette !== resolved;
+    root.dataset.appearance = choice;
+    root.dataset.palette = resolved;
+    root.style.colorScheme = resolved;
+    document.body.classList.toggle('reading-dark', dark);
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#22241f' : '#efede7');
+    if (select) {
+      select.value = choice;
+      select.title = '外观 · ' + select.selectedOptions[0].textContent;
+    }
+    if (quick) {
+      quick.setAttribute('aria-pressed', String(dark));
+      quick.textContent = dark ? '浅色阅读' : '深色阅读';
+      quick.title = '手动切换外观，可在页顶重新选择跟随系统';
+      quick.hidden = false;
+    }
+    if (changed) window.dispatchEvent(new Event('welkin-appearance'));
+  }
+
+  function update(animate = true) {
+    fade?.skipTransition();
+    const switching = (root.dataset.palette === 'dark') !== isDark();
+    const phase = document.getElementById('feature-stage')?.dataset.archiveView;
+    if (!animate || !switching || document.hidden || reduced.matches ||
+        phase === 'opening' || phase === 'closing' || !document.startViewTransition) {
+      apply();
+      return;
+    }
+    // Snapshot only the visible viewport so even a long article can change
+    // colour as one surface. Never interrupt a sleeve that is in flight.
+    root.classList.add('changing-palette');
+    const current = document.startViewTransition(apply);
+    fade = current;
+    current.finished.finally(() => {
+      if (fade === current) {
+        fade = null;
+        root.classList.remove('changing-palette');
+      }
+    });
+  }
+
+  function set(value) {
+    choice = valid(value);
+    try {
+      if (choice === 'system') localStorage.removeItem(key);
+      else localStorage.setItem(key, choice);
+      temporary = false;
+    } catch { temporary = true; }
+    update();
+  }
+
+  read();
+  apply();
+  document.addEventListener('DOMContentLoaded', () => {
+    select = document.getElementById('appearance-select');
+    quick = document.getElementById('reading-theme');
+    select?.addEventListener('change', () => set(select.value));
+    quick?.addEventListener('click', () => set(isDark() ? 'light' : 'dark'));
+    apply();
+  }, { once: true });
+  const sync = () => { if (choice === 'system') update(); };
+  if (system.addEventListener) system.addEventListener('change', sync);
+  else system.addListener(sync);
+  window.addEventListener('storage', event => {
+    if (event.key !== null && event.key !== key) return;
+    read();
+    update();
+  });
+  window.addEventListener('pageshow', () => { read(); update(false); });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) { read(); update(false); }
+  });
+})();
+</script>

@@ -31,6 +31,7 @@ export const glassFragment = `
   uniform sampler2D photoMap;
   uniform sampler2D paperPattern;
   uniform float photoMix;
+  uniform float welkinNight;
   uniform vec2 lightShift;
   uniform vec3 reflectionSpot;
   uniform vec2 pixelScale;
@@ -144,6 +145,14 @@ export const glassFragment = `
     c = mix(c, vec3(.96, .72, .39), .29 * gold);
     c = mix(c, vec3(1., .985, .936), halo * (.05 + .62 * lip + .17 * top));
     a += .15 * halo * bevel + .16 * gold;
+    // A dark room has dimmer broad reflections. Keep a thin, cool specular
+    // edge and the warmer return from the brass. Photographs stay in sRGB.
+    if (welkinNight > .5) {
+      c = c * vec3(.092,.123,.13) + vec3(.003,.006,.008);
+      c += vec3(.27,.305,.29) * clamp(.42 * lip * polished + .62 * catchLight +
+        .48 * caustic + .29 * edgeSky * cut + .18 * line * side + .28 * halo * bevel, 0., 1.);
+      c += vec3(.34,.185,.058) * gold;
+    }
     if (clarity > .001) {
       // Trace to the inner sheet. A ray striking an inside wall first folds
       // back once, creating the narrow mirrored image along a polished edge.
@@ -162,12 +171,17 @@ export const glassFragment = `
       vec3 label = texture2D(printMap, uv).rgb;
       vec3 art = texture2D(photoMap, photo).rgb;
       if (photoMix < .999) art = mix(texture2D(paperPattern, photo).rgb, art, photoMix);
+      if (welkinNight > .5) {
+        float pigment = smoothstep(.044,.84,dot(label,vec3(.21,.72,.07)));
+        label = mix(vec3(.78,.742,.643),vec3(.032,.039,.034),pigment);
+        if (photoMix < .999) art = mix(vec3(.03,.04,.034) + .022 * art, texture2D(photoMap, photo).rgb, photoMix);
+      }
       vec3 content = mix(label, art, ink);
       float secondary = step(.001, max(excess.x, excess.y));
       content *= mix(vec3(1.), transmission, .06 + .64 * cut);
       // A tiny coloured return in the edge is enough. Do not repeat type
       // from the caption along the cut or brighten an entire night scene.
-      content = mix(content, mix(vec3(.86,.87,.80), art, ink), cut * .85);
+      content = mix(content, mix(mix(vec3(.86,.87,.80),vec3(.04,.05,.044),welkinNight), art, ink), cut * .85);
       content *= 1. - .14 * stripe(margin, 0., 0., .018) - .18 * secondary;
       float echo = stripe(margin, -.017, .0015, .007) * step(0.,sheet)
         * smoothstep(-.15,.02,photoEdge) * front;
@@ -181,7 +195,7 @@ export const glassFragment = `
       a = mix(a, 1., amount);
     }
 
-    c = mix(c, vec3(.86,.85,.80), smoothstep(.05,1.,haze));
+    c = mix(c, mix(vec3(.86,.85,.80),vec3(.016,.018,.014),welkinNight), smoothstep(.05,1.,haze));
     // Reach the room colour continuously before releasing the back row.
     float presence = 1. - smoothstep(.31, .89, haze);
     gl_FragColor = vec4(c, clamp(a + .18 * haze, 0., 1.) * presence);
