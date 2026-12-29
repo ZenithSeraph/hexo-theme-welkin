@@ -1,13 +1,13 @@
 /*
  * Procedural glass archives for the Welkin theme.
  * Art direction: layered glass and quiet studio lighting, informed by RhineLabUI.
- * Models, textures and marks are original. The signed travelling-wave profile
+ * Models, textures and marks are original. The archive height profile
  * follows RhineLabUI's MIT-licensed baselineSelectionWave:
  * https://github.com/LBEILC/RhineLabUI/blob/main/src/motion.ts
  * Adapted motion formulas: Copyright (c) 2026 LBEILC (MIT).
  */
 import * as THREE from 'three';
-import { spring as advanceSpring, advanceTravel, liftAt, turnAt, updateMarker } from './archive-motion.mjs';
+import { spring as advanceSpring, advanceTravel, liftAt, turnAt, createMarkerHover, updateMarker } from './archive-motion.mjs';
 import { glassVertex, glassFragment } from './sleeve-glass.mjs';
 import { drawPrint, printLayout, sheetWidth, sheetHeight } from './archive-print.mjs';
 import { RoundedBoxGeometry } from './vendor/RoundedBoxGeometry.js';
@@ -72,6 +72,7 @@ function initializeGlassScene() {
   let lastPointerClick = null;
   let suppressNextClick = false;
   let hoverCellKey = '';
+  const markerHover = createMarkerHover(invalidate);
   let titleHoverTimer = 0;
   let titleHoverGeneration = 0;
   let titlePendingKey = '';
@@ -93,7 +94,7 @@ function initializeGlassScene() {
   const columnArticleOffset = Math.max(1, Math.ceil(buttons.length / 5));
   const columnPitch = 2.53;
   const rowPitch = 0.365;
-  // Share a slower clock across the lift, camera and waves, without delaying input.
+  // Share a slower clock across the lift, camera and rack, without delaying input.
   const motionRate = 0.72;
   const liftHeight = 2.10;
   const travel = { value: 0, velocity: 0 };
@@ -109,7 +110,6 @@ function initializeGlassScene() {
   let overviewSpan = 7;
   let inspectionSpan = 2.6;
   let inspectionOffsetY = 0;
-  let pulses = [];
   let renderer;
 
   try {
@@ -171,8 +171,6 @@ function initializeGlassScene() {
   const planeUp = new THREE.Vector3();
   const planeRight = new THREE.Vector3();
   const restOffset = new THREE.Vector3();
-  const lightX = { value: 0, velocity: 0 };
-  const lightY = { value: 0, velocity: 0 };
   // A restrained perspective gives the nearer shelves scale and parallax.
   // Keep a matching reference camera for the subpixel return test.
   const surveyDistance = 23;
@@ -200,11 +198,6 @@ function initializeGlassScene() {
 
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2();
-  const pointerTarget = new THREE.Vector2();
-  const pointerCurrent = new THREE.Vector2();
-  const reflectionSpot = new THREE.Vector3();
-  const pixelScale = new THREE.Vector2();
-  const poolLight = { value: 0, velocity: 0 };
   const archives = [];
   const poolCells = [];
   const cellStates = new Map();
@@ -305,7 +298,7 @@ function initializeGlassScene() {
   scene.add(extractedPose);
   const shadeMap = textureFrom((ctx, w, h) => {
     ctx.scale(w / 360, h / 300);
-    for (const [blur, opacity] of [[21, .21], [7, .12]]) {
+    for (const [blur, opacity] of [[28, .14], [10, .095]]) {
       ctx.shadowOffsetX = w;
       ctx.shadowOffsetY = 0;
       ctx.shadowBlur = blur * w / 360;
@@ -317,7 +310,9 @@ function initializeGlassScene() {
   // Match the instanced shadow program used on the first frame. Some drivers
   // otherwise defer a second shader compilation until the first extraction.
   const shade = registry(new THREE.InstancedMesh(registry(new THREE.PlaneGeometry(3.6, 3)), shadeMaterial, 1));
-  shade.position.set(.016, -.099, -.24);
+  // Account for the oblique reading camera so the contact shadow lands
+  // just below and to the right, opposite the key, when the file settles.
+  shade.position.set(.114, -.143, -.24);
   shade.renderOrder = -1;
   extractedPose.add(shade);
 
@@ -370,9 +365,6 @@ function initializeGlassScene() {
     depthWrite: true,
     uniforms: {
       halfSize: { value: new THREE.Vector3(width / 2, height / 2, thickness / 2) },
-      lightShift: { value: pointerCurrent },
-      reflectionSpot: { value: reflectionSpot },
-      pixelScale: { value: pixelScale },
       aperture: { value: new THREE.Vector4() },
       printMap: { value: blankPaperTexture },
       photoMap: { value: fallbackCoverTexture },
@@ -421,17 +413,15 @@ function initializeGlassScene() {
     return nearestArticleCell(index, selectedCell, buttons.length, columnArticleOffset);
   }
 
-  function surfaceAt(column, row, time) {
+  function surfaceAt(column, row) {
     const columnDistance = column - laneFocus.value;
     const columnStrength = 0.25 + 0.75 * Math.exp(-0.5 * (columnDistance / 0.55) ** 2);
     const rowDistance = (row - shoulder.value) * 1.5 + columnDistance * 0.38;
     const shoulderHeight = standingWave(rowDistance) * columnStrength;
     const valley = 0.10 * Math.sin((row - shoulder.value) * 0.82 + columnDistance * 0.71) * (0.3 + 0.7 * columnStrength);
-    let wave = 0;
-    if (!reduced) {
-      for (const pulse of pulses) wave += selectionWave(Math.hypot(row - pulse.row, (column - pulse.column) * 2.2), (time - pulse.time) * motionRate / 1000);
-    }
-    return shoulderHeight + valley + THREE.MathUtils.clamp(wave, -0.6, 0.6) * 0.11;
+    // Height is a function of the rack position. A separate travelling
+    // pulse kept scattering highlights after the scroll spring had stopped.
+    return shoulderHeight + valley;
   }
 
   function advanceTitleFade(state, target, time) {
@@ -525,20 +515,18 @@ function initializeGlassScene() {
         const inspected = key === inspectedKey;
         let cell = cellStates.get(key);
         if (!cell) {
-          cell = { column, row, key, active: chosen ? 1 : 0, hover: 0, title: 0, titleFrom: 0,
-            marker: { value: chosen ? 1 : 0, velocity: 0, since: null }, titleTarget: 0, titleStartedAt: time, worldPosition: new THREE.Vector3() };
+          cell = { column, row, key, active: chosen ? 1 : 0, title: 0, titleFrom: 0,
+            marker: { value: chosen ? 1 : 0, velocity: 0 }, titleTarget: 0, titleStartedAt: time, worldPosition: new THREE.Vector3() };
           cell.postIndex = articleAt(cell);
           cellStates.set(key, cell);
         }
         cell.pass = pass;
         liveCells[count++] = cell;
         const activeTarget = chosen ? 1 : 0;
-        const hoverTarget = viewPhase === 'overview' && key === hoverCellKey ? 1 : 0;
+        const hoverTarget = viewPhase === 'overview' && key === markerHover.key;
         cell.active = Math.abs(cell.active - activeTarget) < .001 ? activeTarget : cell.active + (activeTarget - cell.active) * blend;
-        const hoverBlend = reduced ? 1 : 1 - Math.exp(-(hoverTarget ? 9 : 14) * dt);
-        cell.hover = Math.abs(cell.hover - hoverTarget) < .002 ? hoverTarget : cell.hover + (hoverTarget - cell.hover) * hoverBlend;
-        moving = updateMarker(cell.marker, hoverTarget, chosen, time, dt / motionRate, reduced) || moving;
-        moving ||= cell.active !== activeTarget || cell.hover !== hoverTarget;
+        moving = updateMarker(cell.marker, hoverTarget, chosen, dt / motionRate, reduced) || moving;
+        moving ||= cell.active !== activeTarget;
         moving = advanceTitleFade(cell, viewPhase === 'overview' && key === titleVisibleKey ? 1 : 0, time) || moving;
         titleOpacity = Math.max(titleOpacity, cell.title);
         const extracted = inspected ? extraction.value : 0;
@@ -549,7 +537,7 @@ function initializeGlassScene() {
         cell.detailed = contents > 0;
         cell.retreat = retreat;
         cell.turn = extracted * (1 - inspection.value);
-        const y = baseY + surfaceAt(column, row, time) + cell.active * .40 + extracted * liftHeight - retreat * .33 + cell.hover * .008;
+        const y = baseY + surfaceAt(column, row) + cell.active * .40 + extracted * liftHeight - retreat * .33;
         const liveScroll = inspected ? THREE.MathUtils.lerp(shoulder.value, inspectionCell.anchorScroll ?? shoulder.value, extracted) : shoulder.value;
         cell.worldPosition.set(column * columnPitch, y, (liveScroll - row) * rowPitch + smooth((extracted - .82) / .18) * .36);
         if (inspected) {
@@ -615,7 +603,13 @@ function initializeGlassScene() {
       atlasAttribute.setXYZW(slot, (index % atlasColumns) * atlasTileWidth / atlasWidth, 1 - (Math.floor(index / atlasColumns) + 1) * atlasTileHeight / atlasHeight, atlasTileWidth / atlasWidth, atlasTileHeight / atlasHeight);
       const centralInk = .23 * Math.exp(-.5 * ((cell.row - shoulder.value) / 3) ** 2) + .77 * cell.active;
       titleOpacityAttribute.setX(slot, Math.max(cell.column === 0 ? centralInk : 0, cell.title) * (1 - inspection.value));
-      glassAttribute.setXYZW(slot, cell.clarity, .58 * cell.hover + .4 * cell.active, cell.retreat, (index * 7 % 13) / 13);
+      // Adjacent rows share a light source. A raised neighbour blocks part of
+      // the sky across the narrow gap. Keep measuring the real gap on the arc.
+      const near = liveCells[k - 1];
+      const blocker = near?.column === cell.column ? near : null;
+      const rise = blocker ? blocker.worldPosition.y - cell.worldPosition.y : 0;
+      const gap = blocker ? Math.max(0, blocker.worldPosition.z - cell.worldPosition.z - thickness) : rowPitch;
+      glassAttribute.setXYZW(slot, cell.clarity, rise, cell.retreat, gap);
       poolCells[slot++] = cell;
     }
     poolCells.length = slot;
@@ -653,14 +647,6 @@ function initializeGlassScene() {
     return envelope * (shoulderRise + crest) * 0.4676;
   }
 
-  function selectionWave(distance, age) {
-    if (age < 0 || age > 1.35) return 0;
-    const t = Math.max(0, Math.min(1, age / 0.13));
-    const onset = t * t * t * (10 - 15 * t + 6 * t * t);
-    const travelled = distance - age * 10;
-    return 0.68 * onset * Math.exp(-age * 2.5) * smooth((1.35 - age) / 0.4) * Math.cos(travelled * 0.58) * Math.exp(-0.5 * (travelled / 3.4) ** 2);
-  }
-
   function qualityProfile(crisp) {
     const cap = crisp || !lowThroughput ? 2 : (mobileView ? 1.25 : 1.5);
     // Drop resolution only during movement on a consistently slow renderer.
@@ -674,7 +660,6 @@ function initializeGlassScene() {
   function publishDrawingBuffer() {
     const width = renderingContext.drawingBufferWidth;
     const height = renderingContext.drawingBufferHeight;
-    pixelScale.set(2 / Math.max(width, 1), 2 / Math.max(height, 1));
     mount.dataset.drawingBufferWidth = String(width);
     mount.dataset.drawingBufferHeight = String(height);
     mount.dataset.drawingBufferPixels = String(width * height);
@@ -1082,9 +1067,7 @@ function initializeGlassScene() {
     const dt = motionRate * (previousTime ? Math.min(46, frameInterval) / 1000 : 1 / 60);
     previousTime = time;
     const blend = reduced ? 1 : 1 - Math.exp(-11 * dt);
-    pulses = reduced ? [] : pulses.filter(pulse => (time - pulse.time) * motionRate < 1350);
-    let unsettled = pulses.length > 0;
-    unsettled = advanceSceneMotion(dt) || unsettled;
+    let unsettled = advanceSceneMotion(dt);
     unsettled = updatePool(time, blend, dt) || unsettled;
     const detail = THREE.MathUtils.clamp(inspection.value, 0, 1);
     const distance = THREE.MathUtils.lerp(surveyDistance, readingDistance, detail);
@@ -1112,16 +1095,9 @@ function initializeGlassScene() {
       cameraTarget.copy(file).addScaledVector(planeRight, -x * frameSpan)
         .addScaledVector(planeUp, -y * frameSpan).addScaledVector(liveDirection, -depth);
     }
-    unsettled = spring(lightX, pointerTarget.x, 21, dt) || unsettled;
-    unsettled = spring(lightY, pointerTarget.y, 21, dt) || unsettled;
-    const following = !reduced && hoverCellKey && viewPhase === 'overview';
-    unsettled = spring(poolLight, following ? 1 : 0, following ? 16 : 11, dt) || unsettled;
-    reflectionSpot.set(lightX.value / .78, lightY.value / .68, poolLight.value * (1 - detail));
-    pointerCurrent.set(lightX.value, lightY.value);
+    // Only archive travel changes the viewpoint. Hover never moves the room or lens.
     cameraPosition.copy(cameraTarget).addScaledVector(liveDirection, distance);
     camera.position.copy(cameraPosition);
-    camera.position.x += pointerCurrent.x * .50 * detail;
-    camera.position.y += pointerCurrent.y * .34 * detail;
     camera.lookAt(cameraTarget);
     camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(span / (2 * distance)));
     camera.updateProjectionMatrix();
@@ -1188,9 +1164,7 @@ function initializeGlassScene() {
     renderWidth = Math.round(bounds.width);
     renderHeight = Math.round(bounds.height);
     const aspect = bounds.width / bounds.height;
-    const nextColumns = mobile ? 3 : 5;
-    if (nextColumns !== columns) pulses = [];
-    columns = nextColumns;
+    columns = mobile ? 3 : 5;
     setCameraAngle(mobile);
     mount.dataset.archiveColumns = String(columns);
     mount.dataset.archiveRows = String(rows);
@@ -1250,7 +1224,7 @@ function initializeGlassScene() {
     selected = index;
     requestCover(index);
     scheduleWarmup();
-    clearTitleHover();
+    clearHover();
     if (!qualityLocked && !reduced) applyQuality(qualityProfile(false));
     if (!pendingInspectionCell && viewPhase !== 'overview' && index !== inspectionIndex) {
       lockTransitionQuality();
@@ -1259,10 +1233,6 @@ function initializeGlassScene() {
       setViewPhase('closing');
     }
     updateFocusTarget();
-    if (!reduced) {
-      if (!pendingInspectionCell) pulses.push({ row: selectedCell.row, column: 0, time: performance.now() });
-      pulses = pulses.slice(-6);
-    }
     invalidate();
   }
 
@@ -1282,7 +1252,7 @@ function initializeGlassScene() {
 
   function beginOpen(index) {
     if (!Number.isInteger(index) || index < 0 || index >= archives.length) return;
-    clearTitleHover();
+    clearHover();
     const continuingInspection = (viewPhase !== 'overview' || travel.value > 0) && inspectionIndex === index;
     const nextCell = pendingInspectionCell || selectedCell;
     // A late re-open can reverse the same file immediately. A different
@@ -1306,8 +1276,6 @@ function initializeGlassScene() {
     if (!continuingInspection && (!prewarmComplete || !archives[index].printReady)) { readiness.value = 0; readiness.velocity = 0; }
     dragOffset = 0;
     viewIntent = true;
-    hoverCellKey = '';
-    pointerTarget.set(0, 0);
     setViewPhase('opening');
     requestCover(index, true);
     scheduleWarmup(true);
@@ -1327,11 +1295,10 @@ function initializeGlassScene() {
   }
 
   function closeEvent() {
-    clearTitleHover();
+    clearHover();
     pendingOpenIndex = null;
     pendingInspectionCell = null;
     viewIntent = false;
-    pointerTarget.set(0, 0);
     if (viewPhase !== 'overview') { lockTransitionQuality(); setViewPhase('closing'); }
     if (reduced) {
       travel.value = 0;
@@ -1397,7 +1364,7 @@ function initializeGlassScene() {
         if (selected !== centralIndex) {
           // This restores the caption, not a new user selection. Set the local
           // identity first so the queued MutationObserver does not enqueue a
-          // fresh wave, replace selectedCell, or move the standing shoulder.
+          // new selection, replace selectedCell, or move the rack.
           selected = centralIndex;
           requestCover(centralIndex);
           restoredIndex = centralIndex;
@@ -1406,7 +1373,7 @@ function initializeGlassScene() {
       setViewPhase('overview');
       // The detail controller blocks selector clicks until overview. Restore
       // its DOM caption only after releasing that guard; local identity is
-      // already synchronized, so the observer cannot start another wave.
+      // already synchronized, so the observer cannot move the rack again.
       if (restoredIndex !== null) {
         stage.dataset.selectionRestore = 'true';
         try { buttons[restoredIndex].click(); }
@@ -1426,6 +1393,10 @@ function initializeGlassScene() {
     scene.fog.color.copy(background);
     renderer.setClearColor(background, 1);
     insertMaterial.color.set(night.value ? '#39443f' : '#ffffff');
+    // Both maps contain a warm grey pigment. At night their reflected RGB
+    // must stay below the background or a contact shadow becomes a halo.
+    shadeMaterial.color.set(night.value ? '#313731' : '#ffffff');
+    poolShadowMaterial.color.copy(shadeMaterial.color);
     restingTab.set(night.value ? '#d1af7e' : '#c1a475');
     selectedTab.set(night.value ? '#dca45a' : '#b78b4c');
     mount.dataset.palette = night.value ? 'dark' : 'light';
@@ -1443,7 +1414,7 @@ function initializeGlassScene() {
       frame = 0;
       previousTime = 0;
       clearHold();
-      clearTitleHover();
+      clearHover();
       cancelQualityRestore();
       cancelWarmup();
     } else { scheduleWarmup(); invalidate(); }
@@ -1486,8 +1457,7 @@ function initializeGlassScene() {
     if (!wheelInput.push(event, { width: stage.clientWidth, height: stage.clientHeight })) return;
     if (event.cancelable) event.preventDefault();
     cancelQualityRestore();
-    clearTitleHover();
-    hoverCellKey = '';
+    clearHover();
   }
 
   function interruptWheelInput() { wheelInput?.reset(); }
@@ -1497,8 +1467,10 @@ function initializeGlassScene() {
     holdTimer = 0;
   }
 
-  function clearTitleHover() {
-    const hadTitle = titleHoverTimer || titlePendingKey || titleVisibleKey;
+  function clearHover() {
+    const hadTitle = Boolean(titleVisibleKey);
+    hoverCellKey = '';
+    markerHover.follow('');
     titleHoverGeneration += 1;
     if (titleHoverTimer) clearTimeout(titleHoverTimer);
     titleHoverTimer = 0;
@@ -1509,8 +1481,13 @@ function initializeGlassScene() {
     if (hadTitle) invalidate();
   }
 
+  function followMarker(key) {
+    hoverCellKey = key;
+    markerHover.follow(key === cellKey(selectedCell) ? '' : key);
+  }
+
   function prepareTitleHover(cell) {
-    clearTitleHover();
+    clearHover();
     if (!cell || cell.column === 0 || viewPhase !== 'overview') return;
     const key = cell.key;
     const generation = titleHoverGeneration;
@@ -1521,7 +1498,7 @@ function initializeGlassScene() {
       titleHoverTimer = 0;
       const heldHere = pointerStart?.type === 'touch' && pointerStart.cell?.key === key && !pointerStart.moved && !pointerStart.cancelled;
       if (titlePendingKey !== key || viewPhase !== 'overview' || !visible() || (hoverCellKey !== key && !heldHere)) {
-        clearTitleHover();
+        clearHover();
         return;
       }
       titlePendingKey = '';
@@ -1551,7 +1528,7 @@ function initializeGlassScene() {
       if (Math.hypot(dx, dy) > 8) {
         pointerStart.moved = true;
         clearHold();
-        clearTitleHover();
+        clearHover();
       }
       if (pointerStart.moved && pointerStart.phase === 'overview') {
         previewPull(Math.abs(dx) >= Math.abs(dy) * 1.3 ? dx / 36 : 0);
@@ -1566,39 +1543,22 @@ function initializeGlassScene() {
     if (viewPhase === 'open') {
       const cell = hitCell(event);
       canvas.style.cursor = cell?.key === cellKey(inspectionCell) ? 'pointer' : 'zoom-out';
-      if (reduced) return;
-      const rect = canvas.getBoundingClientRect();
-      pointerTarget.set(THREE.MathUtils.clamp((event.clientX - rect.left) / rect.width * (mobileView ? 2 : 3) - 1, -1, 1),
-        THREE.MathUtils.clamp(1 - (event.clientY - rect.top) / rect.height * 2, -1, 1));
-      invalidate();
       return;
     }
     if (viewPhase !== 'overview') return;
     const cell = hitCell(event);
     canvas.style.cursor = cell ? 'pointer' : 'default';
-    // Hover only gives this one object a small highlight. It never changes the
-    // selected article, the standing wave centre, or the camera target.
+    // Hit testing only drives the local brass marker and delayed title.
     const key = cell?.key || '';
-    // Flow across the entire surface, including travel inside a wide file.
-    if (!reduced) {
-      pointerTarget.set(pointer.x * .78, pointer.y * .68);
-      invalidate();
-    }
-    if (hoverCellKey !== key) {
-      hoverCellKey = key;
-      prepareTitleHover(cell);
-      invalidate();
-    }
-    else if (cell && cell.column !== 0 && !titlePendingKey && !titleVisibleKey) prepareTitleHover(cell);
+    if (hoverCellKey === key) return;
+    prepareTitleHover(cell);
+    followMarker(key);
   }
 
   function pointerLeave(event) {
     if (touchGestures?.ignoresPointer(event)) return;
-    clearTitleHover();
-    hoverCellKey = '';
+    clearHover();
     canvas.style.cursor = 'default';
-    pointerTarget.set(0, 0);
-    invalidate();
   }
 
   function inspectClick(cell, phase) {
@@ -1646,13 +1606,13 @@ function initializeGlassScene() {
     if (pointerStart && event.pointerId !== pointerStart.id) {
       pointerStart.cancelled = true;
       clearHold();
-      clearTitleHover();
+      clearHover();
       suppressNextClick = true;
       return;
     }
     suppressNextClick = false;
     lastPointerClick = null;
-    clearTitleHover();
+    clearHover();
     pointerStart = { id: event.pointerId, type: event.pointerType, phase: viewPhase, x: event.clientX, y: event.clientY, time: performance.now(), moved: false, cancelled: false, held: false, cell: hitCell(event) };
     canvas.setPointerCapture(event.pointerId);
     if (event.pointerType === 'touch' && pointerStart.phase === 'overview' && pointerStart.cell) {
@@ -1661,8 +1621,7 @@ function initializeGlassScene() {
         holdTimer = 0;
         if (!pointerStart || pointerStart.moved || pointerStart.cancelled) return;
         pointerStart.held = true;
-        hoverCellKey = pointerStart.cell.key;
-        invalidate();
+        followMarker(pointerStart.cell.key);
       }, 300);
     }
   }
@@ -1670,7 +1629,7 @@ function initializeGlassScene() {
   function pointerUp(event) {
     if (touchGestures?.ignoresPointer(event)) return;
     clearHold();
-    clearTitleHover();
+    clearHover();
     if (pointerStart) {
       const dx = event.clientX - pointerStart.x;
       const dy = event.clientY - pointerStart.y;
@@ -1679,7 +1638,6 @@ function initializeGlassScene() {
       const detailHold = pointerStart.phase !== 'overview' && elapsed > 650;
       suppressNextClick = pointerStart.cancelled || pointerStart.held || pointerStart.moved || detailHold || Math.hypot(dx, dy) > 8;
       lastPointerClick = { phase: pointerStart.phase, moved: suppressNextClick, cell: pointerStart.cell };
-      if (pointerStart.held) { hoverCellKey = ''; invalidate(); }
       pointerStart = null;
       previewPull(0);
       if (swipe && canNavigateArchives()) step(fingerDirection(dx));
@@ -1690,7 +1648,7 @@ function initializeGlassScene() {
   function pointerCancel(event) {
     if (touchGestures?.ignoresPointer(event) || !pointerStart) return;
     clearHold();
-    clearTitleHover();
+    clearHover();
     pointerStart = null;
     lastPointerClick = null;
     suppressNextClick = true;
@@ -1702,7 +1660,7 @@ function initializeGlassScene() {
     if (document.hidden) {
       wheelInput?.reset();
       clearHold();
-      clearTitleHover();
+      clearHover();
       cancelQualityRestore();
       cancelWarmup();
       if (frame) cancelAnimationFrame(frame);
@@ -1715,9 +1673,6 @@ function initializeGlassScene() {
     dragOffset = 0;
     reduced = reducedQuery.matches;
     if (reduced) {
-      pointerTarget.set(0, 0);
-      pointerCurrent.set(0, 0);
-      pulses = [];
       shoulder.value = selectedCell.row;
       shoulder.velocity = 0;
       laneFocus.value = 0;
@@ -1749,7 +1704,7 @@ function initializeGlassScene() {
       wheelInput?.reset();
       cancelQualityRestore();
       clearHold();
-      clearTitleHover();
+      clearHover();
       lastPointerClick = null;
       suppressNextClick = false;
       const cell = gesture.kind === 'feature-link'
@@ -1762,18 +1717,15 @@ function initializeGlassScene() {
     onStep(direction) {
       dragOffset = 0;
       cancelQualityRestore();
-      clearTitleHover();
-      hoverCellKey = '';
+      clearHover();
       step(direction);
     },
     onHold(gesture) {
       if (viewPhase !== 'overview' || !gesture.payload?.cell) return;
-      hoverCellKey = gesture.payload.cell.key;
-      invalidate();
+      followMarker(gesture.payload.cell.key);
     },
     onPreviewEnd() {
-      clearTitleHover();
-      if (hoverCellKey) { hoverCellKey = ''; invalidate(); }
+      clearHover();
     },
     onTap(gesture) {
       if (gesture.kind === 'feature-link') {
@@ -1808,7 +1760,7 @@ function initializeGlassScene() {
     else {
       wheelInput?.reset();
       clearHold();
-      clearTitleHover();
+      clearHover();
       cancelQualityRestore();
       cancelWarmup();
       if (frame) cancelAnimationFrame(frame);
@@ -1842,7 +1794,7 @@ function initializeGlassScene() {
     event.preventDefault();
     wheelInput?.reset();
     clearHold();
-    clearTitleHover();
+    clearHover();
     cancelQualityRestore();
     cancelWarmup();
     cancelCovers();
@@ -1876,7 +1828,7 @@ function initializeGlassScene() {
     touchGestures?.destroy();
     touchGestures = null;
     clearHold();
-    clearTitleHover();
+    clearHover();
     cancelQualityRestore();
     cancelWarmup();
     cancelCovers(true);

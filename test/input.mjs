@@ -140,6 +140,30 @@ console.log('PASS pixel/line/page units, small trackpad deltas, cadence, inertia
 }
 console.log('PASS cancelable first delta + noncancelable continuation; native starts, timeout, reset and pinch release');
 
+// Passive motion may hit-test and start a local dwell. It must not move
+// a lens, repaint the shelf, or relight the print as the pointer crosses it.
+{
+  const scene = fs.readFileSync(new URL('../source/assets/welkin/glass-scene.js', import.meta.url), 'utf8');
+  const handler = scene.slice(scene.indexOf('  function pointerMove(event) {'), scene.indexOf('  function pointerLeave(event) {'));
+  const cell = { key: '0:4', column: 0 };
+  const context = {
+    touchGestures: null, pointerStart: null, pointerQuery: { matches: true }, viewPhase: 'overview',
+    inspectionCell: cell, hoverCellKey: '', canvas: { style: {} }, hitCell: () => cell,
+    prepareTitleHover() {}, followMarker(key) { context.hoverCellKey = key; }, cellKey: c => c.key,
+    invalidate() { assert.fail('passive movement scheduled a redraw'); },
+  };
+  vm.runInNewContext(handler, context);
+  for (const phase of ['overview', 'open', 'closing']) {
+    context.viewPhase = phase;
+    for (const x of [140, 260, 515, 341]) {
+      context.pointerMove({ pointerType: 'mouse', clientX: x, clientY: 358 });
+      assert.equal(context.canvas.style.cursor, 'pointer');
+    }
+  }
+  assert.equal(context.hoverCellKey, cell.key);
+}
+console.log('PASS passive movement does not move the camera or request a redraw');
+
 // Exercise the actual stage wheel handler without a renderer: title acceptance,
 // control exclusions, expanded-list/native scroll and ctrl zoom are contracts.
 {
@@ -151,7 +175,7 @@ console.log('PASS cancelable first delta + noncancelable continuation; native st
   let enabled = true, accepted = 0, resets = 0;
   const context = vm.createContext({ stage, classifyArchiveTarget, canNavigateArchives: () => enabled,
     wheelInput: { reset: () => resets++, push: () => { accepted++; return true; } },
-    cancelQualityRestore() {}, clearTitleHover() {}, clearDwell() {}, hoverCellKey: '', hoverLockedUntil: 0, performance: { now: () => 100 },
+    cancelQualityRestore() {}, clearHover() {},
   });
   vm.runInContext(handler, context);
   function send(id, extra = {}) {

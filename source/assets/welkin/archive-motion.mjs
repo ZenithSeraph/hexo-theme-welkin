@@ -26,12 +26,34 @@ export function advanceTravel(state, opening, step, reduced) {
 export const liftAt = t => t * (2 - t);
 export const turnAt = t => t * t * (1.85 - .85 * t);
 
-export function updateMarker(marker, hovered, active, time, dt, reduced) {
-  if (!hovered || active) marker.since = null;
-  else if (marker.since === null) marker.since = time;
-  // A fast pass illuminates the edge only. Settle a small brass accent
-  // into the slot after a dwell. Keep its last velocity on pointer leave.
-  const waiting = marker.since !== null && time - marker.since < 145;
-  const target = active ? 1 : hovered && !waiting ? .76 : 0;
-  return spring(marker, target, target ? 16 : 12, dt, reduced) || waiting;
+// A passing pointer should not wake the renderer. Wait on one cancellable
+// timer, even on high-refresh displays, then animate only the local marker.
+export function createMarkerHover(wake, clock = globalThis) {
+  let pending = '';
+  let shown = '';
+  let timer = null;
+  return {
+    get key() { return shown; },
+    follow(key) {
+      if (key === pending) return;
+      if (timer !== null) clock.clearTimeout(timer);
+      timer = null;
+      pending = key;
+      if (shown) {
+        shown = '';
+        wake();
+      }
+      if (!key) return;
+      timer = clock.setTimeout(() => {
+        timer = null;
+        shown = key;
+        wake();
+      }, 145);
+    },
+  };
+}
+
+export function updateMarker(marker, hovered, active, dt, reduced) {
+  const target = active ? 1 : hovered ? .76 : 0;
+  return spring(marker, target, target ? 16 : 12, dt, reduced);
 }
