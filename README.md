@@ -33,17 +33,21 @@ An Arknights-inspired Hexo theme with interactive glass archives and paper readi
 
 ## 安装
 
-需要 Node.js **20.19.0 或更高版本**，推荐 Node.js 24。本主题已用 Hexo 8.1.2 验证。
+最低支持 Node.js **20.19.0**。新站推荐使用 Node.js 24 或 26 LTS。本主题已用 Hexo 8.1.2 验证。
 
 在现有 Hexo 站点根目录执行：
 
 ```sh
 git clone https://github.com/ZenithSeraph/hexo-theme-welkin.git themes/welkin
 npm install hexo-renderer-ejs hexo-generator-index hexo-generator-archive hexo-generator-category hexo-generator-tag
-npm install --prefix themes/welkin --omit=dev
+npm ci --prefix themes/welkin --omit=dev
 ```
 
-也可以下载 Release 中的 ZIP，将其顶层文件夹解压并改名为 `themes/welkin`，再执行上面的两个 npm 安装命令。站点还需要可渲染 Markdown 的插件，例如 `hexo-renderer-marked`。
+也可以从仓库的 **Code → Download ZIP** 下载源码，将顶层文件夹解压并改名为 `themes/welkin`，再执行上面的两个 npm 命令。站点还需要可渲染 Markdown 的插件，例如 `hexo-renderer-marked`。
+
+更新主题后，保留随源码提供的 `package-lock.json`，重新执行 `npm ci --prefix themes/welkin --omit=dev`。该命令只重装主题目录里的依赖。请保留可选依赖，sharp 和 esbuild 需要其中的平台组件。
+
+主题使用 `hexo-front-matter` 5 读取标签顺序，文章日期和永久链接仍交给 Hexo 处理。独立安装会把解析器固定引用的 `yaml` 2.7.1 更新到 2.9.1。若自行把主题并入站点的依赖树，npm 只读取根项目的 `overrides`。请将主题 `package.json` 中的 `overrides.hexo-front-matter` 合并到站点根配置的同一位置，保留 Hexo 自己声明的解析器版本。
 
 在**站点根目录**的 `_config.yml` 设置自己的信息：
 
@@ -61,6 +65,10 @@ tag_dir: tags
 ```
 
 若部署到子目录，请将 `url` 和 `root` 设置为对应路径，例如 `https://example.com/blog` 与 `/blog/`。站点原有文章链接规则可继续使用。
+
+### 日期与永久链接
+
+使用含年月日的链接时，请让本地和 CI 构建进程的 `TZ` 与站点 `_config.yml` 中的 `timezone` 一致，例如都设为 `Asia/Hong_Kong`。Hexo 8.1.2 会按站点时区解析未标时区的日期，再按构建机时区生成日期路径。两者不同，午夜附近的文章可能落到相邻日期。已有站点更换构建环境前，请先对照旧链接。
 
 ## 分类与标签索引
 
@@ -92,7 +100,8 @@ date: 2026-01-01 12:00:00
 categories:
   - Notes
 tags:
-  - Example
+  - Travel
+  - Photos
 cover: /images/cover.webp
 description: A short description.
 toc: true
@@ -129,7 +138,9 @@ theme_config:
 
 ## 开发与验证
 
-在本主题仓库根目录执行 `npm install` 后运行 `npm test`。测试在 `work/tmp/` 临时生成空站点和虚构内容，覆盖根路径、子目录、静态正文、分页、草稿排除、资源链接、触摸和滚轮输入，也会检查相邻帧运动、动作中断、档案排版、历史返回、场景打包、压缩体积、许可证和原始模块回退。
+在主题仓库根目录执行 `npm ci`，再运行 `npm test`。GitHub Actions 在主分支推送和拉取请求时使用 Node.js 20.19.0、22、24 和 26 运行测试，并在 Node.js 24 下检查打包清单和已知漏洞。
+
+测试只在 `work/tmp/` 构建虚构站点。用相反的标签顺序、跨年午夜前后的文章和不同构建时区，核对文章页、索引、归档、时间戳和永久链接。其他用例覆盖空站、根路径和子目录、分页、草稿排除、资源指纹、触摸与滚轮、动效衔接、档案排版、历史返回、系统外观、打包体积、许可证和原始模块回退。
 
 主题脚本、样式和 WebGL 资源位于 `source/assets/welkin/`，模板位于 `layout/`。该仓库仅提供主题及文档，不包含作者的网站文章、图片、站点配置、部署凭据或原站点的 Git 历史。
 

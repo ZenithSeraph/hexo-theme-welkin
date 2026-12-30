@@ -1,6 +1,7 @@
 // Exercise the shipped home template, controller and list without a network.
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
 import ejs from 'ejs';
 
@@ -19,9 +20,19 @@ const html = ejs.render(await source('layout/index.ejs'), {
   welkin_metadata: () => posts[0], welkin_collection: value => value, url_for: value => value,
 });
 
+const browserErrors = [];
+async function closeWindow(w) {
+  // Let pending mutation observers see the live document before jsdom removes it.
+  await nextTurn();
+  w.close();
+  await nextTurn();
+  if (browserErrors.length) throw new AggregateError(browserErrors, 'Unexpected jsdom errors');
+}
+
 function create(state = null) {
   const dom = new JSDOM(html + '<footer id="site-footer" hidden><span id="article-total"></span></footer>',
     { url:'https://example.com/blog/', runScripts:'outside-only', pretendToBeVisual:true });
+  dom.virtualConsole.on('jsdomError', error => browserErrors.push(error));
   const w = dom.window;
   const d = w.document;
   const get = id => d.getElementById(id);
@@ -68,7 +79,7 @@ let saved;
     saved = w.history.state;
     assert.equal(w.location.search, '');
     assert.equal(saved.welkin.top, 1130);
-  } finally { w.close(); }
+  } finally { await closeWindow(w); }
 }
 {
   const { w, get, key, rows } = create(saved);
@@ -85,7 +96,7 @@ let saved;
     assert(get('archive').hidden);
     key('ArrowLeft');
     assert.equal(get('feature-stage').dataset.selectedIndex, '0');
-  } finally { w.close(); }
+  } finally { await closeWindow(w); }
 }
 console.log('PASS archive navigation: keys, filters, input normalization, history and return to the shelf.');
 
@@ -96,6 +107,7 @@ for (const remembered of [null, 'dark', 'light', 'unknown', 'blocked']) {
   const dom = new JSDOM('<meta name="theme-color"><body>' + appearance + '<select id="appearance-select">' +
     '<option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select>' +
     '<button id="reading-theme" hidden></button></body>', { url: 'https://example.test/', runScripts: 'outside-only' });
+  dom.virtualConsole.on('jsdomError', error => browserErrors.push(error));
   const w = dom.window;
   const doc = w.document;
   const select = doc.getElementById('appearance-select');
@@ -150,6 +162,6 @@ for (const remembered of [null, 'dark', 'light', 'unknown', 'blocked']) {
     scheme(false);
     check('system', false);
     if (remembered !== 'blocked') assert.equal(w.localStorage.getItem(themeKey), null);
-  } finally { w.close(); }
+  } finally { await closeWindow(w); }
 }
 console.log('PASS appearance: initial OS scheme, live updates, manual overrides, storage, history and restricted storage.');
