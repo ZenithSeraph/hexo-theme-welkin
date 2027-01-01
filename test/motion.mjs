@@ -1,6 +1,6 @@
 // Deterministic tests for the motion shared by the camera, glass and controls.
 import assert from 'node:assert/strict';
-import { advanceTravel, liftAt, turnAt, createMarkerHover, updateMarker } from '../source/assets/welkin/archive-motion.mjs';
+import { advanceTravel, liftAt, turnAt, createMarkerHover, updateMarker, printStart, shelfPrintWeight } from '../source/assets/welkin/archive-motion.mjs';
 
 const marker = () => ({ value: 0, velocity: 0 });
 const travel = () => ({ value: 0, velocity: 0 });
@@ -61,6 +61,12 @@ function tick(state, opening, seconds) {
 }
 
 const sample = [];
+// An off-centre selection reuses the same texture slot. Both sides of the
+// swap must be invisible, even when the reader changes direction there.
+assert.equal(shelfPrintWeight(0), 1);
+assert.equal(shelfPrintWeight(printStart), 0);
+assert.equal(shelfPrintWeight(1), 0);
+assert(shelfPrintWeight(printStart - .0001) < .00001);
 for (const fps of [30, 60, 90, 120, 160]) {
   // A marker eases in on a dwell, and eases out on release.
   const tab = marker();
@@ -75,12 +81,25 @@ for (const fps of [30, 60, 90, 120, 160]) {
   }
   assert.equal(tab.value, 0);
 
+  // Retarget a partly raised clip without a one-frame jump, then release it.
+  for (let i = 0; i < 4; i++) updateMarker(tab, true, false, dt, false);
+  const velocity = tab.velocity;
+  updateMarker(tab, false, true, .001, false);
+  assert(velocity > 0 && tab.velocity >= .95 * velocity);
+  for (let i = 0; i < fps; i++) {
+    updateMarker(tab, false, false, dt, false);
+    assert(tab.value >= 0 && tab.value <= 1);
+  }
+  assert.equal(tab.value, 0);
+
   const at = travel();
   for (let i = 0; i < 2 * fps; i++) {
     const prev = at.value;
     tick(at, true, dt);
     assert(at.value >= prev && at.value <= 1);
     assert(liftAt(at.value) >= turnAt(at.value));
+    assert(turnAt(at.value) >= turnAt(prev));
+    assert(shelfPrintWeight(turnAt(at.value)) <= shelfPrintWeight(turnAt(prev)));
     if (i + 1 === fps / 2) sample.push(at.value);
   }
   assert.equal(at.value, 1);
@@ -88,6 +107,7 @@ for (const fps of [30, 60, 90, 120, 160]) {
     const prev = at.value;
     tick(at, false, dt);
     assert(at.value <= prev && at.value >= 0);
+    assert(shelfPrintWeight(turnAt(at.value)) >= shelfPrintWeight(turnAt(prev)));
   }
   assert.equal(at.value, 0);
 }

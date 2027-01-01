@@ -63,8 +63,6 @@ export const glassFragment = `
     vec3 ray = refract(i, n, 1. / 1.51);
     vec3 toExit = (halfSize - sign(ray) * point) / max(abs(ray), vec3(.0001));
     float travel = max(.0, min(toExit.x, min(toExit.y, toExit.z)));
-    vec3 exitPoint = point + travel * ray;
-    vec3 end = exitPoint / halfSize;
     vec3 exitAxis = step(toExit, vec3(travel + .0001));
     float bounce = 1. - smoothstep(.726, .762, dot(abs(ray), exitAxis));
     vec3 transmission = exp2(-vec3(.93, .31, .285) * travel);
@@ -109,45 +107,49 @@ export const glassFragment = `
     vec3 d = max(halfSize - abs(point), vec3(0.));
     float edge = min(max(d.x,d.y), min(max(d.y,d.z),max(d.x,d.z)));
     float pixel = clamp(fwidth(edge), .0012, .026);
-    float lip = 1. - smoothstep(.0015, .009 + pixel, edge);
-    float bevel = 1. - smoothstep(.009, .045 + pixel, edge);
-    float seam = stripe(edge, .020, .002, pixel + .004);
-    float facet = stripe(edge, .036 - .009 * end.y, .001, pixel + .007);
+    float lip = 1. - smoothstep(.0015, .008 + pixel, edge);
+    float bevel = 1. - smoothstep(.006, .038 + pixel, edge);
+    float seam = stripe(edge, .017, .001, pixel + .005);
+    // The reflected opening belongs to the room. A raised file crosses it,
+    // but the pointer, artwork loading and elapsed time never move the light.
+    float pane = fillPoint.x + .43 * fillPoint.y;
+    float softbox = stripe(pane, 1.82, .17, .86) * smoothstep(.48, .91, reflected.z);
+    float glint = stripe(pane, 1.26, .018, .12) * smoothstep(.48, .91, reflected.z);
 
     // The rear face appears cool at the critical angle. One soft return
     // follows the refracted ray through the thickness of the cut.
     float rear = stripe(glassDepth, -.55, .027, .32);
     float returnLight = stripe(glassDepth, .46 - .14 * ray.z, .014, .176);
     float farLip = stripe(glassDepth, -.78, .01, .11);
-    float prism = stripe(glassDepth, .005 + .07 * end.y, .002, .31) * side;
+    float exitHeight = (point.y + travel * ray.y) / halfSize.y;
+    float prism = stripe(glassDepth, .005 + .07 * exitHeight, .002, .31) * side;
     float foot = stripe(point.y + .12 * point.z, halfSize.y - .14, .008, .24) * side;
     float low = smoothstep(-1., 1., p.y);
     float exposure = .20 + .27 * sky + .13 * low + .09 * top - .24 * shade;
     exposure -= .065 * cut * (1. - window) + .04 * shade * rear;
     float value = clamp(exposure - .24 * rear * cut - .075 * side + .055 * returnLight * cut, .03, .9);
-    vec3 c = mix(vec3(.037,.113,.121), vec3(.976,.99,.973), value);
+    vec3 c = mix(vec3(.027,.122,.135), vec3(.976,.99,.973), value);
     c *= mix(vec3(1.), transmission, .76);
-    c = mix(c, vec3(.037,.105,.115), clamp(.55 * seam + .37 * bevel + .165 * bounce, 0., .77));
-    float a = .050 + .042 * (1. - low) + cut * (.249 + .11 * side + .18 * rear + .156 * shade);
+    c = mix(c, vec3(.034,.115,.125), clamp(.34 * seam + .28 * bevel + .18 * bounce, 0., .72));
+    float a = .030 + .026 * (1. - low) + cut * (.194 + .12 * side + .15 * rear + .17 * shade);
     float soft = window * (.22 + .51 * fresnel + .18 * bevel);
     float luster = .12 + .32 * sky + .25 * source + .31 * rimFill;
     float glimmer = lip * (.13 + .36 * sky + .56 * sun + .23 * window) + .18 * sun * bevel;
     float caustic = cut * (.62 * returnLight + .72 * farLip) * (.45 + luster);
     caustic *= .57 + .51 * keyLight;
     caustic += prism * (.14 + .23 * rimFill) + foot * (.09 + .18 * rimFill);
-    glimmer *= .71 + .46 * keyLight;
+    glimmer *= .47 + .49 * keyLight + .28 * window;
     float gloss = (glimmer + caustic + .44 * fresnel * sky) * access;
     c = mix(c, vec3(1.,.998,.982), clamp(soft + gloss, 0., 1.));
-    a += .16 * window + .59 * lip + .29 * seam + .19 * fresnel + .31 * caustic;
+    a += .14 * window + .47 * lip + .20 * seam + .19 * fresnel + .25 * caustic;
 
-    float rim = stripe(edge, .059 + .011 * end.x, .002, .013 + pixel) * front * clarity;
-    float catchLight = facet * (.45 + .51 * sky + .23 * window) * clarity;
-    c = mix(c, vec3(.049,.17,.17), .48 * rim * (1. - .6 * sky));
-    c = mix(c, vec3(.996,1.,1.), catchLight);
-    a += .28 * rim + .36 * catchLight;
+    // Break the reflected lip where it turns away from the window.
+    float catchLight = bevel * (.13 + .48 * softbox + .28 * glint + .31 * window) * clarity;
+    c = mix(c, vec3(.966,1.,1.), catchLight);
+    a += .32 * catchLight;
     if (welkinNight > .5) {
       c = c * vec3(.076,.096,.10) + vec3(.004,.007,.006);
-      c += vec3(.255,.289,.294) * min(1., .65 * glimmer + .72 * catchLight + .70 * caustic + .24 * soft);
+      c += vec3(.285,.339,.347) * min(1., .68 * glimmer + .84 * catchLight + .67 * caustic + .24 * soft);
     }
     if (clarity > .001) {
       // Trace to the inner sheet. A ray striking an inside wall first folds
@@ -162,8 +164,10 @@ export const glassFragment = `
       vec2 inset = min(photo, 1. - photo);
       float margin = min(frame.x, frame.y);
       float photoEdge = min(inset.x, inset.y);
-      float paper = smoothstep(-.0005, .001, margin) * step(0., sheet) * step(.005, -ray.z);
-      float ink = smoothstep(-.0005, .001, photoEdge);
+      float edgeAA = clamp(fwidth(margin), .0007, .012);
+      float inkAA = clamp(fwidth(photoEdge), .0007, .016);
+      float paper = smoothstep(-.5 * edgeAA, .5 * edgeAA, margin) * step(0., sheet) * step(.005, -ray.z);
+      float ink = smoothstep(-.5 * inkAA, .5 * inkAA, photoEdge);
       vec3 label = texture2D(printMap, uv).rgb;
       vec3 art = texture2D(photoMap, photo).rgb;
       if (photoMix < .999) art = mix(texture2D(paperPattern, photo).rgb, art, photoMix);
@@ -181,13 +185,26 @@ export const glassFragment = `
       content *= 1. - .14 * stripe(margin, 0., 0., .018) - .18 * secondary;
       float echo = stripe(margin, -.017, .0015, .007) * step(0.,sheet)
         * smoothstep(-.15,.02,photoEdge) * front;
-      c = mix(c, art, .38 * echo);
+      c = mix(c, art, .38 * echo * clarity);
       float amount = clarity * paper * (1. - .18 * secondary) * (.51 + .49 * front) * (1. - .61 * top);
       float tone = dot(content, vec3(.21,.72,.07));
       float reflection = .025 * fresnel + (.003 + .024 * tone) * window + .065 * cut + .075 * bevel;
+      reflection += (.012 * glint + .044 * softbox) * (.38 + .62 * tone) * front;
       vec3 reflectedColor = mix(vec3(1.,.998,.972), vec3(.46,.55,.59), welkinNight);
       c = mix(c, mix(content, reflectedColor, reflection), amount);
       a = mix(a, 1., amount);
+      // Light piped through the clear margin returns the colour of the
+      // studio behind it. Keep the photograph and lettering untouched.
+      float surround = front * (1. - paper) * clarity * (1. - bevel);
+      float edgeRay = stripe(edge, .031 + .006 * p.x, .001, pixel + .005);
+      // The opposite bevel catches a narrow, reversed image of the window.
+      // Its footprint sweeps only with the viewing angle, including at night.
+      float opposite = stripe(fillPoint.x - .46 * fillPoint.y, .28, .12, .78);
+      float returnBeam = edgeRay * (.16 + .65 * softbox + .58 * opposite + .24 * window);
+      vec3 transmitted = mix(vec3(.79,.934,.92), vec3(.057,.089,.090), welkinNight);
+      c = mix(c, transmitted, .58 * surround);
+      c = mix(c, reflectedColor, clamp(surround * returnBeam, 0., 1.));
+      a += (.12 + .23 * softbox + .16 * glint + .56 * returnBeam) * surround;
     }
 
     c = mix(c, mix(vec3(.86,.85,.80),vec3(.016,.018,.014),welkinNight), smoothstep(.05,1.,haze));

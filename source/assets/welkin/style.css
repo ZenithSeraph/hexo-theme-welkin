@@ -63,9 +63,10 @@ button,a,input,select { -webkit-tap-highlight-color:transparent; }
 .feature-media::before {
  will-change:transform,opacity;
  content:""; position:absolute; inset:0; z-index:-1; pointer-events:none;
- background:linear-gradient(128deg,rgb(255 255 255 / .56),transparent 38%,rgb(255 255 255 / .12)),rgb(250 248 241 / .88);
- border:1px solid rgb(255 255 255 / .92); border-radius:6px;
- box-shadow:inset 0 1px 0 #fff,inset -1px -1px 1px rgb(73 99 94 / .10),0 1px 2px rgb(53 65 64 / .06),0 9px 19px -13px rgb(59 52 39 / .23);
+ background:linear-gradient(121deg,#fff9,transparent 32%,#fff2 47%,transparent 64%),
+   linear-gradient(155deg,rgb(251 251 246 / .91),rgb(242 243 235 / .76));
+ border:1px solid rgb(255 255 255 / .85); border-radius:9px;
+ box-shadow:inset 0 1px #fff,inset -1px -1px 2px rgb(73 99 94 / .12),0 1px 2px rgb(53 65 64 / .07),0 17px 36px -24px rgb(53 63 52 / .27);
  opacity:clamp(.006,calc(var(--archive-detail)*1.27),1); transform:translateY(calc((1 - var(--archive-detail))*14px));
 }
 .feature-link,.detail-panel { pointer-events:auto; }
@@ -80,10 +81,12 @@ button,a,input,select { -webkit-tap-highlight-color:transparent; }
 .cover-layer { position:absolute; inset:0; height:100%; width:100%; object-fit:cover; object-position:center 43%; opacity:0; pointer-events:none; }
 .cover-status { display:none; position:absolute; top:28px; right:28px; z-index:3; font-size:12px; color:var(--muted); background:#f5f4edcc; padding:5px 8px; opacity:clamp(0,calc((var(--archive-detail) - .3)*2),1); pointer-events:none; }
 [data-glass-cover="fallback"] .cover-status { display:block; }
-.feature-link { position:absolute; left:26px; right:26px; top:43%; transform:translateY(calc(-50% - var(--archive-detail)*var(--heading-travel,0px))); display:block; opacity:1; transition:opacity .32s var(--ease); }
-[data-archive-view="closing"][data-returning-selection] .feature-link { opacity:clamp(0,calc((var(--archive-detail) - .3)/.45),1); }
-.feature-link:focus-visible { outline:none; }
-.feature-link:focus-visible h2 { text-decoration:underline; text-decoration-thickness:1px; text-underline-offset:7px; }
+.feature-link { position:absolute; left:26px; right:26px; top:43%; transform:translateY(calc(-50% - var(--archive-detail)*var(--heading-travel,0px))); display:block; opacity:1; }
+/* The outgoing caption follows the file. Only the restored caption needs
+   a time-based fade once it has been replaced in the overview. */
+[data-archive-view="closing"][data-returning-selection] .feature-link { opacity:clamp(0,calc((var(--archive-travel) - .045)*3.2),1); }
+[data-archive-view="overview"] .feature-link { transition:opacity .42s var(--ease); }
+.feature-link:focus-visible { outline:2px solid var(--accent); outline-offset:7px; border-radius:4px; }
 .post-meta { display:flex; gap:13px; align-items:center; color:var(--muted); font-size:12px; margin:0 0 16px; }
 .post-meta time { font-family:var(--latin); font-size:12px; letter-spacing:.025em; }
 .post-meta time:before { content:""; display:inline-block; vertical-align:middle; margin-right:13px; width:24px; height:1px; background:var(--accent); }
@@ -186,8 +189,9 @@ button,a,input,select { -webkit-tap-highlight-color:transparent; }
 :root[data-palette="dark"] { --studio:34 36 31; background:#22241f; }
 .reading-dark .blank-sleeves i { background:linear-gradient(113deg,#8eaba53b,#24312e88 50%,#637a7461); box-shadow:inset 0 0 0 2px #dde5da35,0 3px 0 #73817c6e,0 16px 22px -12px #0006; }
 .reading-dark .feature-media::before {
- background:linear-gradient(128deg,#eaf9e709,transparent 40%,#c6dcba05),rgb(45 48 42 / .94);
- border-color:#9aa69038; box-shadow:inset 0 1px 0 #ffffff0a,0 12px 25px -13px #0006;
+ background:linear-gradient(121deg,#eaf9e711,transparent 36%,#c6dcba06 48%,transparent 68%),
+   linear-gradient(155deg,rgb(47 52 47 / .96),rgb(40 44 39 / .83));
+ border-color:#adc2ae35; box-shadow:inset 0 1px #ffffff12,inset 0 -1px #131e1b66,0 17px 36px -22px #0008;
 }
 .reading-dark :is(#feature-category,#detail-excerpt th,.return-archive,#reset-search,.entry:hover .entry-title) { color:var(--accent); }
 .reading-dark #detail-excerpt { color:#d1d6c7; scrollbar-color:#737964 transparent; }

@@ -7,7 +7,7 @@
  * Adapted motion formulas: Copyright (c) 2026 LBEILC (MIT).
  */
 import * as THREE from 'three';
-import { spring as advanceSpring, advanceTravel, liftAt, turnAt, createMarkerHover, updateMarker } from './archive-motion.mjs';
+import { spring as advanceSpring, advanceTravel, liftAt, turnAt, createMarkerHover, updateMarker, printStart, shelfPrintWeight } from './archive-motion.mjs';
 import { glassVertex, glassFragment } from './sleeve-glass.mjs';
 import { drawPrint, printLayout, sheetWidth, sheetHeight } from './archive-print.mjs';
 import { RoundedBoxGeometry } from './vendor/RoundedBoxGeometry.js';
@@ -179,6 +179,7 @@ function initializeGlassScene() {
   const returnProbeCamera = new THREE.PerspectiveCamera(10, 1, 3, 55);
   const currentReturnProbe = new THREE.Vector3();
   const settledReturnProbe = new THREE.Vector3();
+  const returnProbes = [[-1, -1], [-1, 1], [1, -1], [1, 1], [0, 0]];
   const direction = new THREE.Vector3();
   const cameraRight = new THREE.Vector3();
   const cameraUp = new THREE.Vector3();
@@ -214,15 +215,19 @@ function initializeGlassScene() {
   const textures = new Set();
   const registry = resource => { resources.add(resource); return resource; };
   const tabMaterial = registry(new THREE.MeshPhongMaterial({
-    color: '#fffdf4', specular: '#bca577', shininess: 34, toneMapped: false, transparent: true, depthWrite: false,
+    color: '#fffdf7', specular: '#dcc8a4', shininess: 24, toneMapped: false, transparent: true, depthWrite: false,
   }));
   tabMaterial.onBeforeCompile = shader => {
-    shader.vertexShader = shader.vertexShader.replace('#include <common>', '#include <common>\nattribute float tabWeight; varying float brass;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\nbrass = tabWeight;');
-    shader.fragmentShader = shader.fragmentShader.replace('#include <common>', '#include <common>\nvarying float brass;')
-      .replace('#include <color_fragment>', '#include <color_fragment>\ndiffuseColor.a *= brass;');
+    shader.vertexShader = shader.vertexShader.replace('#include <common>', '#include <common>\nattribute float tabWeight; varying vec2 brass;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nbrass = vec2(tabWeight, position.x);');
+    shader.fragmentShader = shader.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec2 brass;')
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        // The satin finish has a narrow burnished shoulder, fixed to the clip.
+        float shoulder = 1. - smoothstep(.0, .028, abs(brass.y + .042));
+        diffuseColor.rgb *= .83 + .19 * smoothstep(-.09, .09, brass.y) + .31 * shoulder;
+        diffuseColor.a *= brass.x;`);
   };
-  tabMaterial.customProgramCacheKey = () => 'welkin-brass-1';
+  tabMaterial.customProgramCacheKey = () => 'welkin-brass-2';
 
   function textureFrom(draw, width, height) {
     const surface = document.createElement('canvas');
@@ -298,12 +303,12 @@ function initializeGlassScene() {
   scene.add(extractedPose);
   const shadeMap = textureFrom((ctx, w, h) => {
     ctx.scale(w / 360, h / 300);
-    for (const [blur, opacity] of [[28, .14], [10, .095]]) {
+    for (const [blur, opacity] of [[30, .13], [12, .08]]) {
       ctx.shadowOffsetX = w;
       ctx.shadowOffsetY = 0;
       ctx.shadowBlur = blur * w / 360;
       ctx.shadowColor = 'rgba(48, 57, 53,' + opacity + ')';
-      ctx.fillRect(-360 + 64, 66, 232, 168);
+      ctx.fillRect(-360 + 71, 71, 218, 158);
     }
   }, 512, 420);
   const shadeMaterial = registry(new THREE.MeshBasicMaterial({ map: shadeMap, transparent: true, depthWrite: false, toneMapped: false }));
@@ -375,7 +380,7 @@ function initializeGlassScene() {
     vertexShader: glassVertex,
     fragmentShader: glassFragment,
   }));
-  const poolTabGeometry = registry(new RoundedBoxGeometry(.17, .038, .061, 2, .009));
+  const poolTabGeometry = registry(new RoundedBoxGeometry(.173, .029, .055, 2, .010));
   const tabWeight = new THREE.InstancedBufferAttribute(new Float32Array(poolCapacity), 1).setUsage(THREE.DynamicDrawUsage);
   poolTabGeometry.setAttribute('tabWeight', tabWeight);
   const poolShadowMaterial = registry(new THREE.MeshBasicMaterial({ map: shadowTexture, transparent: true, depthWrite: false, opacity: 0.22, toneMapped: false }));
@@ -399,8 +404,8 @@ function initializeGlassScene() {
   titleBatch.renderOrder = 2;
   // All surfaces share a pose. Upload one transform buffer for the whole file.
   for (const mesh of [insertBatch, titleBatch, hitBatch]) mesh.instanceMatrix = shellBatch.instanceMatrix;
-  const restingTab = new THREE.Color('#c1a475');
-  const selectedTab = new THREE.Color('#b78b4c');
+  const restingTab = new THREE.Color();
+  const selectedTab = new THREE.Color();
   // Include instance colors in the program compiled before the first draw.
   tabBatch.setColorAt(0, selectedTab);
   const poolMatrix = new THREE.Object3D();
@@ -413,9 +418,7 @@ function initializeGlassScene() {
     return nearestArticleCell(index, selectedCell, buttons.length, columnArticleOffset);
   }
 
-  function surfaceAt(column, row) {
-    const columnDistance = column - laneFocus.value;
-    const columnStrength = 0.25 + 0.75 * Math.exp(-0.5 * (columnDistance / 0.55) ** 2);
+  function surfaceAt(row, columnDistance, columnStrength) {
     const rowDistance = (row - shoulder.value) * 1.5 + columnDistance * 0.38;
     const shoulderHeight = standingWave(rowDistance) * columnStrength;
     const valley = 0.10 * Math.sin((row - shoulder.value) * 0.82 + columnDistance * 0.71) * (0.3 + 0.7 * columnStrength);
@@ -445,7 +448,7 @@ function initializeGlassScene() {
 
   function detailMixes(extracted, cameraProgress, ready = 1) {
     // The print appears only after its file begins to clear the surrounding row.
-    const contents = smooth((cameraProgress - 0.07) / 0.54) * smooth((extracted - 0.2) / 0.55) * ready;
+    const contents = smooth((cameraProgress - printStart) / .42) * smooth((extracted - .2) / .45) * ready;
     const glass = smooth((cameraProgress - 0.25) / 0.65) * contents;
     return { contents, glass };
   }
@@ -466,10 +469,10 @@ function initializeGlassScene() {
   function bindArtwork(selectedKey, inspectedKey, blend, dt) {
     // Fade the old file in its own slot. Never transfer a previous photograph
     // to the next article while the decode is pending.
-    const inspecting = viewPhase !== 'overview';
+    const inspecting = viewPhase !== 'overview' && (inspectedKey === selectedKey || inspection.value > printStart);
     const key = inspecting ? inspectedKey : selectedKey;
-    const record = archives[inspecting ? inspectionIndex : selected];
-    if (key !== shownKey && (inspecting || previewAlpha <= .022 || reduced)) {
+    const record = archives[inspecting ? inspectionIndex : articleAt(selectedCell)];
+    if (key !== shownKey && (viewPhase !== 'overview' || previewAlpha <= .022 || reduced)) {
       shownRecord = record;
       shownKey = key;
       previewAlpha = 0;
@@ -501,6 +504,9 @@ function initializeGlassScene() {
     const selectedKey = cellKey(selectedCell);
     const inspectedKey = cellKey(inspectionCell);
     const mixes = detailMixes(extraction.value, inspection.value, readiness.value);
+    const shelfWeight = selectedKey === inspectedKey ? 1 : shelfPrintWeight(inspection.value);
+    // Hand the clip back as the file enters its slot, without advancing the rack.
+    const markedKey = viewIntent || inspection.value > printStart ? inspectedKey : selectedKey;
     let moving = bindArtwork(selectedKey, inspectedKey, blend, dt);
     let titleOpacity = 0;
     let count = 0;
@@ -508,6 +514,8 @@ function initializeGlassScene() {
     extractedPose.visible = false;
     for (let c = -half; c <= half; c++) {
       const column = anchorColumn + c;
+      const columnDistance = column - laneFocus.value;
+      const columnStrength = .25 + .75 * Math.exp(-.5 * (columnDistance / .55) ** 2);
       for (let r = -rows / 2; r < rows / 2; r++) {
         const row = anchorRow + r;
         const key = column + ':' + row;
@@ -515,7 +523,7 @@ function initializeGlassScene() {
         const inspected = key === inspectedKey;
         let cell = cellStates.get(key);
         if (!cell) {
-          cell = { column, row, key, active: chosen ? 1 : 0, title: 0, titleFrom: 0,
+          cell = { column, row, key, active: { value: chosen ? 1 : 0, velocity: 0 }, title: 0, titleFrom: 0,
             marker: { value: chosen ? 1 : 0, velocity: 0 }, titleTarget: 0, titleStartedAt: time, worldPosition: new THREE.Vector3() };
           cell.postIndex = articleAt(cell);
           cellStates.set(key, cell);
@@ -524,20 +532,20 @@ function initializeGlassScene() {
         liveCells[count++] = cell;
         const activeTarget = chosen ? 1 : 0;
         const hoverTarget = viewPhase === 'overview' && key === markerHover.key;
-        cell.active = Math.abs(cell.active - activeTarget) < .001 ? activeTarget : cell.active + (activeTarget - cell.active) * blend;
-        moving = updateMarker(cell.marker, hoverTarget, chosen, dt / motionRate, reduced) || moving;
-        moving ||= cell.active !== activeTarget;
+        moving = spring(cell.active, activeTarget, 18, dt) || moving;
+        moving = updateMarker(cell.marker, hoverTarget, key === markedKey, dt / motionRate, reduced) || moving;
         moving = advanceTitleFade(cell, viewPhase === 'overview' && key === titleVisibleKey ? 1 : 0, time) || moving;
         titleOpacity = Math.max(titleOpacity, cell.title);
         const extracted = inspected ? extraction.value : 0;
+        cell.brass = Math.max(extracted, cell.active.value);
         const retreat = inspected ? 0 : inspection.value;
         const contents = inspected ? mixes.contents : 0;
-        const preview = key === shownKey ? previewAlpha : 0;
+        const preview = key === shownKey ? previewAlpha * shelfWeight : 0;
         cell.clarity = preview + (1 - preview) * contents;
         cell.detailed = contents > 0;
         cell.retreat = retreat;
         cell.turn = extracted * (1 - inspection.value);
-        const y = baseY + surfaceAt(column, row) + cell.active * .40 + extracted * liftHeight - retreat * .33;
+        const y = baseY + surfaceAt(row, columnDistance, columnStrength) + cell.active.value * .40 + extracted * liftHeight - retreat * .33;
         const liveScroll = inspected ? THREE.MathUtils.lerp(shoulder.value, inspectionCell.anchorScroll ?? shoulder.value, extracted) : shoulder.value;
         cell.worldPosition.set(column * columnPitch, y, (liveScroll - row) * rowPitch + smooth((extracted - .82) / .18) * .36);
         if (inspected) {
@@ -591,17 +599,17 @@ function initializeGlassScene() {
       // A fixed-size insert settles into the top lip. Vary its reflection and
       // depth instead of flattening a solid object into a one-pixel sliver.
       const strength = cell.marker.value;
-      const weight = strength * strength * (3 - 2 * strength) * (1 - smooth(cell.retreat / .56));
+      const weight = smooth(strength) * (1 - smooth(cell.retreat / .56));
       if (weight > .002) {
-        tabOffset.makeTranslation(.68, height / 2 - .010 + .021 * strength, -.067);
+        tabOffset.makeTranslation(.68, height / 2 - .014 + .024 * strength, -.067);
         tabOffset.premultiply(poolMatrix.matrix);
         tabBatch.setMatrixAt(tabs, tabOffset);
         tabWeight.setX(tabs, weight);
-        tabBatch.setColorAt(tabs++, poolColor.copy(restingTab).lerp(selectedTab, cell.active));
+        tabBatch.setColorAt(tabs++, poolColor.copy(restingTab).lerp(selectedTab, cell.brass));
       }
       const index = cell.postIndex;
       atlasAttribute.setXYZW(slot, (index % atlasColumns) * atlasTileWidth / atlasWidth, 1 - (Math.floor(index / atlasColumns) + 1) * atlasTileHeight / atlasHeight, atlasTileWidth / atlasWidth, atlasTileHeight / atlasHeight);
-      const centralInk = .23 * Math.exp(-.5 * ((cell.row - shoulder.value) / 3) ** 2) + .77 * cell.active;
+      const centralInk = .23 * Math.exp(-.5 * ((cell.row - shoulder.value) / 3) ** 2) + .77 * cell.active.value;
       titleOpacityAttribute.setX(slot, Math.max(cell.column === 0 ? centralInk : 0, cell.title) * (1 - inspection.value));
       // Adjacent rows share a light source. A raised neighbour blocks part of
       // the sky across the narrow gap. Keep measuring the real gap on the arc.
@@ -1323,8 +1331,8 @@ function initializeGlassScene() {
     const lift = extraction.value * liftHeight;
     const depth = smooth((extraction.value - .82) / .18) * .36 + extraction.value * ((inspectionCell.anchorScroll ?? shoulder.value) - shoulder.value) * rowPitch;
     let maximum = Math.abs(inspection.value) * 2.5 * renderHeight / overviewSpan;
-    for (const [x, y] of [[-1, -1], [-1, 1], [1, -1], [1, 1], [0, 0]]) {
-      currentReturnProbe.copy(extractedPose.position).add(new THREE.Vector3(x * width / 2, y * height / 2, 0.16));
+    for (const [x, y] of returnProbes) {
+      currentReturnProbe.set(x * width / 2, y * height / 2, .16).add(extractedPose.position);
       settledReturnProbe.copy(currentReturnProbe);
       settledReturnProbe.y -= lift;
       settledReturnProbe.z -= depth;
@@ -1397,8 +1405,8 @@ function initializeGlassScene() {
     // must stay below the background or a contact shadow becomes a halo.
     shadeMaterial.color.set(night.value ? '#313731' : '#ffffff');
     poolShadowMaterial.color.copy(shadeMaterial.color);
-    restingTab.set(night.value ? '#d1af7e' : '#c1a475');
-    selectedTab.set(night.value ? '#dca45a' : '#b78b4c');
+    restingTab.set(night.value ? '#bca580' : '#bead91');
+    selectedTab.set(night.value ? '#caab75' : '#ab8753');
     mount.dataset.palette = night.value ? 'dark' : 'light';
     // Reuse geometry and maps, including the currently inspected article.
     // Wake one frame even when the shelf was at rest.
